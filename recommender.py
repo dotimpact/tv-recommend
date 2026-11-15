@@ -59,24 +59,31 @@ def _generate_structured(
         if model_name in seen_models:
             continue
         seen_models.add(model_name)
-        try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=temperature,
-                    thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
-                    http_options=types.HttpOptions(
-                        timeout=15000,
-                        retry_options=types.HttpRetryOptions(attempts=1),
-                    ),
+        for use_minimal_thinking in (True, False):
+            config_kwargs: dict[str, Any] = {
+                "response_mime_type": "application/json",
+                "response_schema": schema,
+                "temperature": temperature,
+                "http_options": types.HttpOptions(
+                    timeout=30000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
                 ),
-            )
-        except Exception as err:
-            last_err = err
-            continue
+            }
+            if use_minimal_thinking:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_level="MINIMAL"
+                )
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            except Exception as err:
+                last_err = err
+                if use_minimal_thinking and "thinking" in str(err).lower():
+                    continue
+                break
     if last_err is not None:
         raise last_err
     raise RuntimeError("利用可能なLLMモデルがありません。")
@@ -324,16 +331,43 @@ def _load_cached_corpus_texts() -> list[str]:
     return list(by_id.values())
 
 
+def _keyword_in_text(kw: str, text: str) -> bool:
+    """
+    テキスト中にキーワード kw が含まれるかを判定する。
+    'AI' が 'HOKKAIDO' / 'DAIGO' に誤一致するのを防ぐため、
+    ASCII英数字で始まる場合は直前がASCII英数字でないこと、
+    ASCII英数字で終わる場合は直後がASCII英数字でないことを要求する。
+    """
+    k = unicodedata.normalize("NFKC", kw).lower().strip()
+    if not k:
+        return False
+    t = unicodedata.normalize("NFKC", text).lower()
+    if k not in t:
+        return False
+    starts_ascii = bool(re.match(r"^[a-z0-9]", k))
+    ends_ascii = bool(re.search(r"[a-z0-9]$", k))
+    if not starts_ascii and not ends_ascii:
+        return True
+    pattern = re.escape(k)
+    if starts_ascii:
+        pattern = r"(?<![a-z0-9])" + pattern
+    if ends_ascii:
+        pattern = pattern + r"(?![a-z0-9])"
+    return bool(re.search(pattern, t))
+
+
 def sanitize_negative_tags(
     raw_list: list[Any] | None,
     liked: list[dict[str, Any]] | None = None,
+    disliked: list[dict[str, Any]] | None = None,
     candidates: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    3つの高度な検知＋固定辞書により negative_tags を精製する：
+    3つの高度な検知＋固定辞書＋直近重視の移動平均により negative_tags を精製する：
     1) スキーマ粒度分類 (category) ＆ 固定辞書による大分類・広義語の除外と重み上限
     2) liked（見たい履歴）との衝突検知（過去に選んだ番組にも含まれる一般語は除外）
-    3) 番組コーパス全体での出現率 (Document Frequency) 検知（2.5%以上にヒットする広義語は除外、1.2%以上は★1に減衰）
+    3) disliked（好みと違う履歴）での実出現確認・直近移動平均減衰（0件の架空語や古い要素を自然淘汰）
+    4) 番組コーパス全体での出現率 (Document Frequency) 検知（2.5%以上は除外、1.2%以上は★1に減衰）
     """
     if not raw_list:
         return []
@@ -350,19 +384,40 @@ def sanitize_negative_tags(
     normalized = normalize_weighted_list(raw_list)
 
     liked_texts: list[str] = [
-        f"{x.get('title', '')} {x.get('description', '')}".lower()
+        unicodedata.normalize(
+            "NFKC", f"{x.get('title', '')} {x.get('description', '')}"
+        ).lower()
         for x in (liked or [])
+    ]
+    recent_disliked_texts: list[str] = [
+        unicodedata.normalize(
+            "NFKC",
+            f"{x.get('title', '')} {x.get('description', '')} {x.get('genre', '')}",
+        ).lower()
+        for x in (disliked or [])[-20:]
+    ]
+    older_disliked_texts: list[str] = [
+        unicodedata.normalize(
+            "NFKC",
+            f"{x.get('title', '')} {x.get('description', '')} {x.get('genre', '')}",
+        ).lower()
+        for x in (disliked or [])[-65:-20]
     ]
     if candidates is not None:
         corpus_texts = [
-            f"{c.get('title', '')} {c.get('description', '')}".lower()
+            unicodedata.normalize(
+                "NFKC", f"{c.get('title', '')} {c.get('description', '')}"
+            ).lower()
             for c in candidates
         ]
     else:
-        corpus_texts = _load_cached_corpus_texts()
+        corpus_texts = [
+            unicodedata.normalize("NFKC", ct).lower()
+            for ct in _load_cached_corpus_texts()
+        ]
     n_corpus = len(corpus_texts)
 
-    sanitized: list[dict[str, Any]] = []
+    scored_neg: list[tuple[int, int, int, dict[str, Any]]] = []
     for item in normalized:
         name = unicodedata.normalize("NFKC", item["name"]).strip()
         low = name.lower()
@@ -378,15 +433,36 @@ def sanitize_negative_tags(
         ):
             continue
 
-        is_shopping = any(sk.lower() in low for sk in ("ショッピング", "通販", "テレショップ", "買物"))
+        is_shopping = any(
+            sk.lower() in low for sk in ("ショッピング", "通販", "テレショップ", "買物")
+        )
 
         # ② liked 履歴との衝突検知（過去に「見たい」と選んだ番組のタイトル・概要に含まれる語はNGタグから除外）
         if liked_texts and not is_shopping:
-            liked_hits = sum(1 for lt in liked_texts if low in lt)
+            liked_hits = sum(1 for lt in liked_texts if _keyword_in_text(low, lt))
             if liked_hits >= 1:
                 continue
 
+        # disliked 履歴での実出現確認 & 移動平均的な時間減衰
+        r_neg_hits = 0
+        o_neg_hits = 0
         weight = item["weight"]
+        if disliked and not is_shopping:
+            r_neg_hits = sum(
+                1 for dt in recent_disliked_texts if _keyword_in_text(low, dt)
+            )
+            o_neg_hits = sum(
+                1 for dt in older_disliked_texts if _keyword_in_text(low, dt)
+            )
+            if r_neg_hits == 0 and o_neg_hits == 0:
+                continue
+            if r_neg_hits >= 2:
+                weight = max(weight, 2)
+            elif r_neg_hits == 1:
+                weight = max(1, min(2, weight))
+            else:
+                weight = 1
+
         if (
             cat == "subgenre"
             or low in GENERIC_SUBGENRE_NEGATIVE_WORDS
@@ -400,7 +476,7 @@ def sanitize_negative_tags(
 
         # ① 番組コーパスにおける出現率 (DF) 検知
         if n_corpus >= 50 and not is_shopping:
-            df_count = sum(1 for ct in corpus_texts if low in ct)
+            df_count = sum(1 for ct in corpus_texts if _keyword_in_text(low, ct))
             df_ratio = df_count / n_corpus
             if df_ratio >= 0.025:
                 # 全体の2.5%以上にヒットするワードは一般的すぎるため除外
@@ -409,8 +485,288 @@ def sanitize_negative_tags(
                 # 1.2%〜2.5%にヒットするやや広いワードは重みを最大1に制限
                 weight = min(weight, 1)
 
-        sanitized.append({"name": name, "weight": weight})
-    return sorted(sanitized, key=lambda x: x["weight"], reverse=True)
+        scored_neg.append(
+            (weight, r_neg_hits, o_neg_hits, {"name": name, "weight": weight})
+        )
+
+    scored_neg.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    return [t[3] for t in scored_neg[:16]]
+
+
+GENERIC_POSITIVE_WORDS: frozenset[str] = frozenset(
+    {
+        "舞台裏",
+        "歴史",
+        "伝統",
+        "職人",
+        "文化",
+        "社会",
+        "世界",
+        "日本",
+        "人生",
+        "人間",
+        "未来",
+        "現代",
+        "時代",
+        "自然",
+        "科学",
+        "技術",
+        "経済",
+        "政治",
+        "暮らし",
+        "生活",
+        "日常",
+        "家族",
+        "仕事",
+        "食",
+        "料理",
+        "グルメ",
+        "旅",
+        "音楽",
+        "映画",
+        "アート",
+        "芸術",
+        "動物",
+        "生き物",
+        "特集",
+        "企画",
+        "番組",
+        "密着",
+        "徹底",
+        "秘密",
+        "真実",
+        "謎",
+        "魅力",
+        "原点",
+        "挑戦",
+        "奇跡",
+        "物語",
+        "ドラマ",
+        "ドキュメンタリー",
+        "バラエティ",
+        "教育",
+        "教養",
+        "研究",
+        "学び",
+        "知識",
+        "発見",
+        "探検",
+        "紹介",
+        "解説",
+        "情報",
+        "最新",
+        "話題",
+        "注目",
+        "人気",
+        "名作",
+        "傑作",
+        "秘話",
+        "裏側",
+        "現場",
+        "地域",
+        "地方",
+        "ふるさと",
+        "健康",
+        "医療",
+        "環境",
+        "国際",
+        "ニュース",
+        "趣味",
+        "スポーツ",
+        "アニメ",
+        "エンタメ",
+    }
+)
+
+def _strip_encore_suffix(name: str) -> str:
+    """番組名の末尾に付くアンコール放送表記『選』を汎用的に除去する。"""
+    stripped = re.sub(r"[\s　]*選$", "", name.strip()).strip()
+    return stripped if len(stripped) >= 3 else name.strip()
+
+
+def _extract_recurring_series_from_liked(
+    liked: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    liked 履歴全体から2回以上選ばれている定番シリーズ名を抽出し、
+    LLMのサマリー更新で定番シリーズが抜け落ちないように補完候補を返す。
+    """
+    if not liked:
+        return []
+
+    counts: Counter[str] = Counter()
+    display_names: dict[str, str] = {}
+
+    for x in liked:
+        raw_title = str(x.get("title") or "").strip()
+        if not raw_title:
+            continue
+        s_key = normalize_series_key(raw_title)
+        if (
+            not s_key
+            or len(s_key) < 3
+            or "放送大学" in s_key
+            or s_key in BROAD_NEGATIVE_STOPWORDS
+            or s_key in GENERIC_POSITIVE_WORDS
+        ):
+            continue
+
+        # 大文字・小文字を保った表示用シリーズ名を生成
+        base = unicodedata.normalize("NFKC", raw_title)
+        base = re.sub(
+            r"^(?:中国|韓国|韓流|華流|海外|アジア|時代劇|ドラマ|アニメ|映画)[◇▽▼・\s　]+",
+            "",
+            base,
+        )
+        base = re.sub(
+            r"(\s*[#♯]\d+.*|\s*第\d+[話回集節章].*|\s*\(\d+\).*|\s*\((?:字幕|吹替|二か国語|全\d+).*|\s+[▽▼◇].*)$",
+            "",
+            base,
+        )
+        parts = re.split(r"[\s　▽▼◇【「『〜～]", base, maxsplit=1)
+        head = parts[0].strip()
+        disp = head if len(head) >= 3 else base.strip()
+        disp = _strip_encore_suffix(disp)
+        canon_key = unicodedata.normalize("NFKC", disp).lower()
+        if len(disp) > 30 or canon_key in BROAD_NEGATIVE_STOPWORDS or canon_key in GENERIC_POSITIVE_WORDS:
+            continue
+
+        counts[canon_key] += 1
+        # より短いクリーンな表記（または大文字を含む表記）を優先して保持
+        if canon_key not in display_names:
+            display_names[canon_key] = disp
+
+    recurring: list[dict[str, Any]] = []
+    for canon_key, cnt in counts.items():
+        if cnt >= 2:
+            recurring.append(
+                {
+                    "name": display_names[canon_key],
+                    "weight": 3 if cnt >= 3 else 2,
+                }
+            )
+    return recurring
+
+
+def _apply_recency_moving_average(
+    tags: list[dict[str, Any]],
+    liked: list[dict[str, Any]],
+    is_series: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    直近20件 (recent) と 21〜65件前 (older) などの出現頻度に基づき、
+    タグの重み (1〜5) に移動平均的な時間減衰・トレンド強化・汎用語抑制を適用する。
+    """
+    if not tags or not liked:
+        return tags
+
+    recent_items = liked[-20:]
+    older_items = liked[-65:-20]
+    old_all_items = liked[:-20]
+
+    def _to_text(x: dict[str, Any]) -> str:
+        raw = (
+            f"{x.get('title', '')}"
+            if is_series
+            else f"{x.get('title', '')} {x.get('description', '')}"
+        )
+        return unicodedata.normalize("NFKC", raw).lower()
+
+    recent_texts = [_to_text(x) for x in recent_items]
+    older_texts = [_to_text(x) for x in older_items]
+    old_all_texts = [_to_text(x) for x in old_all_items]
+    all_liked_texts = [_to_text(x) for x in liked]
+
+    # 末尾『選』の正規化 + 大文字小文字を無視した重複統合
+    seen: dict[str, dict[str, Any]] = {}
+    for item in tags:
+        raw_name = str(item.get("name") or "").strip()
+        if not raw_name:
+            continue
+        name = _strip_encore_suffix(raw_name) if is_series else raw_name
+        canon = unicodedata.normalize("NFKC", name).lower()
+        w = max(1, min(5, int(item.get("weight", 2))))
+        if canon not in seen or w > seen[canon]["weight"]:
+            seen[canon] = {"name": name, "weight": w}
+
+    norm_corpus: list[str] = []
+    n_corpus = 0
+    if not is_series:
+        corpus_texts = _load_cached_corpus_texts()
+        norm_corpus = [unicodedata.normalize("NFKC", ct).lower() for ct in corpus_texts]
+        n_corpus = len(norm_corpus)
+
+    scored: list[tuple[int, int, int, int, dict[str, Any]]] = []
+    for item in seen.values():
+        name = item["name"]
+        low = unicodedata.normalize("NFKC", name).lower().strip()
+        stem = re.sub(r"(番組|講座|企画)$", "", low).strip()
+        if len(low) < 2:
+            continue
+        if is_series and (
+            low in BROAD_NEGATIVE_STOPWORDS
+            or low in GENERIC_POSITIVE_WORDS
+            or stem in BROAD_NEGATIVE_STOPWORDS
+            or stem in GENERIC_POSITIVE_WORDS
+            or "放送大学" in low
+        ):
+            continue
+        keys = [low]
+        if len(stem) >= 3 and stem != low:
+            keys.append(stem)
+
+        r_hits = sum(1 for txt in recent_texts if any(_keyword_in_text(k, txt) for k in keys))
+        o_hits = sum(1 for txt in older_texts if any(_keyword_in_text(k, txt) for k in keys))
+        total_old_hits = sum(
+            1 for txt in old_all_texts if any(_keyword_in_text(k, txt) for k in keys)
+        )
+        last_idx = max(
+            (idx for idx, txt in enumerate(all_liked_texts) if any(_keyword_in_text(k, txt) for k in keys)),
+            default=-1,
+        )
+
+        w = int(item.get("weight", 2))
+        if r_hits >= 2:
+            # 直近20件で複数回選ばれている旬の関心は ★4〜★5 に強化
+            w = max(w, 4) if r_hits == 2 else 5
+        elif r_hits == 1:
+            # 直近20件で1回選ばれている場合、過去通算実績に応じて ★2〜★5 に設定
+            if total_old_hits >= 2:
+                w = max(4, min(5, w))
+            elif total_old_hits == 1:
+                w = max(3, min(4, w))
+            else:
+                w = max(2, min(3, w))
+        else:
+            # 直近20件で未登場: 21〜65件前にも無ければ自然消滅、あれば時間減衰
+            if o_hits == 0:
+                continue
+            elif o_hits >= 2:
+                w = min(w, 3)
+            else:
+                w = 2
+
+        if not is_series:
+            # 1語だけの汎用一般名詞は重み上限を ★2 に制限
+            if low in GENERIC_POSITIVE_WORDS or stem in GENERIC_POSITIVE_WORDS:
+                w = min(w, 2)
+            # コーパス DF 閾値により広すぎる一般語を抑制
+            if n_corpus >= 50:
+                df_count = sum(
+                    1 for ct in norm_corpus if any(_keyword_in_text(k, ct) for k in keys)
+                )
+                df_ratio = df_count / n_corpus
+                if df_ratio >= 0.018:
+                    w = min(w, 1)
+                elif df_ratio >= 0.008:
+                    w = min(w, 2)
+
+        w = max(1, min(5, w))
+        scored.append((w, r_hits, o_hits, last_idx, {"name": name, "weight": w}))
+
+    scored.sort(key=lambda t: (t[0], t[1], t[2], t[3]), reverse=True)
+    limit = 16
+    return [t[4] for t in scored[:limit]]
 
 
 def format_weighted_tags(items: list[Any] | None) -> str:
@@ -560,7 +916,7 @@ def extract_keyword_matches(
 
     for prog in programs:
         haystack = f"{prog.get('title', '')} {prog.get('description', '')}".lower()
-        hit_words = [kw for kw in active_keywords if kw.lower() in haystack]
+        hit_words = [kw for kw in active_keywords if _keyword_in_text(kw, haystack)]
         if hit_words:
             enriched = dict(prog)
             enriched["match_type"] = "KEYWORD"
@@ -584,6 +940,7 @@ def _build_scoring_prompt(
     negative_tags = sanitize_negative_tags(
         config.get("negative_tags"),
         liked=config.get("liked"),
+        disliked=config.get("disliked"),
         candidates=candidates,
     )
     # タグ蓄積がある場合は直近10件のみ、まだない場合は直近20件をFew-shot例として渡す（プロンプト軽量化・高速化）
@@ -597,6 +954,7 @@ def _build_scoring_prompt(
         f"以下の候補番組リストから、ユーザーにとって見る価値が高い上位 {top_k} 件を厳選し（必ず {top_k} 件近く選出すること）、",
         "score (1〜5) と 1行の推薦理由 (reason) を付与してJSONで出力してください。",
         "※重要: `[新番組/初回]` マークが付いた番組は、新しい良質な番組との出会いを広げるため積極的に上位候補としてピックアップし、スコアを優遇すること。",
+        f"※探索枠の確保: 既存の関心タグに縛られず新しい関心を発掘するため、上位 {top_k} 件のうち 3〜4 件程度は、[探索枠候補] や [新番組/初回]・[ランキング掲載] の中から、既存タグと無関係でも知的好奇心や企画の独自性が高い番組を意図的に選出して混ぜること。",
         "※注意: 「放送大学」の番組はユーザーの関心テーマに強く合致する場合のみ最大1〜2件までに留め、放送大学ばかりを選ばないこと。",
         "",
         f"## ユーザーの関心ジャンル: {', '.join(target_genres)}",
@@ -664,11 +1022,12 @@ def _build_scoring_prompt(
     lines.append("")
     lines.append("## 候補番組リスト")
     for c in candidates:
+        explore_badge = "[探索枠候補] " if c.get("_is_explore") else ""
         new_badge = "[新番組/初回] " if is_new_program(c) else ""
         rank_badge = "[ランキング掲載] " if c.get("is_ranked") else ""
         desc = (c.get("description") or "")[:120]
         lines.append(
-            f"- ID: {c['id']} | {new_badge}{rank_badge}[{c.get('genre', '')}] "
+            f"- ID: {c['id']} | {explore_badge}{new_badge}{rank_badge}[{c.get('genre', '')}] "
             f"{c.get('title', '')} ({c.get('datetime', '')} / {c.get('channel', '')}) "
             f"| 概要: {desc}"
         )
@@ -729,6 +1088,7 @@ def rank_candidates_locally(
         for x in sanitize_negative_tags(
             config.get("negative_tags"),
             liked=config.get("liked"),
+            disliked=config.get("disliked"),
             candidates=candidates,
         )
         if len(x["name"]) >= 2
@@ -746,18 +1106,56 @@ def rank_candidates_locally(
         for bg in vec.keys():
             df_counts[bg] += 1
 
-    liked_vecs: list[tuple[str, Counter[str]]] = []
-    for item in liked:
+    # ユーザーの視聴履歴（liked / disliked）からジャンル親和度を動的に算出（時間減衰付き）
+    pos_genre_weights: Counter[str] = Counter()
+    neg_genre_weights: Counter[str] = Counter()
+
+    total_liked = len(liked)
+    liked_vecs: list[tuple[str, Counter[str], float]] = []
+    for i, item in enumerate(liked):
         l_title = item.get("title", "")
         vec = _char_bigrams(f"{l_title} {item.get('description', '')}")
-        liked_vecs.append((l_title, vec))
+        dist_from_newest = total_liked - 1 - i
+        recency_factor = (
+            1.0
+            if dist_from_newest < 20
+            else (0.85 if dist_from_newest < 50 else 0.70)
+        )
+        liked_vecs.append((l_title, vec, recency_factor))
         for bg in vec.keys():
             df_counts[bg] += 1
+        for tok in re.split(r"[／・/]", item.get("genre") or ""):
+            t = tok.strip()
+            if t:
+                pos_genre_weights[t] += recency_factor
 
-    disliked_vecs: list[Counter[str]] = [
-        _char_bigrams(f"{item.get('title', '')} {item.get('description', '')}")
-        for item in disliked
-    ]
+    total_disliked = len(disliked)
+    disliked_vecs: list[Counter[str]] = []
+    for i, item in enumerate(disliked):
+        disliked_vecs.append(
+            _char_bigrams(f"{item.get('title', '')} {item.get('description', '')}")
+        )
+        dist_from_newest = total_disliked - 1 - i
+        d_recency = (
+            1.0
+            if dist_from_newest < 20
+            else (0.85 if dist_from_newest < 50 else 0.70)
+        )
+        for tok in re.split(r"[／・/]", item.get("genre") or ""):
+            t = tok.strip()
+            if t:
+                neg_genre_weights[t] += d_recency
+
+    def _genre_affinity(genre_str: str) -> float:
+        toks = [t.strip() for t in re.split(r"[／・/]", genre_str or "") if t.strip()]
+        if not toks:
+            return 0.0
+        vals = [
+            (pos_genre_weights[t] - neg_genre_weights[t])
+            / (pos_genre_weights[t] + neg_genre_weights[t] + 4.0)
+            for t in toks
+        ]
+        return sum(vals) / len(vals)
 
     idf: dict[str, float] = {
         bg: math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
@@ -773,7 +1171,10 @@ def rank_candidates_locally(
             return {}
         return {k: val / norm for k, val in weighted.items()}
 
-    unit_liked = [(title, _to_unit_tfidf(vec)) for title, vec in liked_vecs]
+    unit_liked = [
+        (title, _to_unit_tfidf(vec), recency_factor)
+        for title, vec, recency_factor in liked_vecs
+    ]
     unit_disliked = [_to_unit_tfidf(vec) for vec in disliked_vecs]
 
     def _dot(u1: dict[str, float], u2: dict[str, float]) -> float:
@@ -784,46 +1185,44 @@ def rank_candidates_locally(
         return sum(val * u2[k] for k, val in u1.items() if k in u2)
 
     def _pos_tag_matches(tag_name: str, hay_text: str) -> bool:
-        t_low = tag_name.lower().strip()
-        if t_low in hay_text:
+        if _keyword_in_text(tag_name, hay_text):
             return True
-        stem = re.sub(r"(番組|講座|企画)$", "", t_low).strip()
-        if len(stem) >= 3 and stem in hay_text:
+        stem = re.sub(r"(番組|講座|企画)$", "", tag_name.strip()).strip()
+        if len(stem) >= 3 and _keyword_in_text(stem, hay_text):
             return True
         return False
 
-    def _neg_tag_matches(tag_name: str, title_desc_text: str) -> bool:
-        # NGタグは語幹切り詰め（「韓国ドラマ」→「韓国」など）を行わず、
-        # また genre 文字列とも照合しないことで、広範な巻き添え減点を防ぐ
-        t_low = tag_name.lower().strip()
-        return bool(t_low and t_low in title_desc_text)
+    def _neg_tag_matches(tag_name: str, hay_text: str) -> bool:
+        # NGタグは語幹切り詰め（「韓国ドラマ」→「韓国」など）を行わず境界付きで照合する
+        return _keyword_in_text(tag_name, hay_text)
 
     scored_items: list[tuple[float, dict[str, Any]]] = []
+    explore_pool: list[tuple[float, dict[str, Any]]] = []
     for idx, c in enumerate(candidates):
         title_desc_hay = f"{c.get('title', '')} {c.get('description', '')}".lower()
         hay = f"{title_desc_hay} {c.get('genre', '')}".lower()
         ch = c.get("channel") or ""
 
-        # 学習された negative_tags はタイトル・概要に完全部分一致した場合のみ緩やかに減点し、
-        # 減点合計にも上限 (1.0) を設けることでジャンル全体や関心番組が潰れないようにする。
-        neg_hits = [nt for nt in neg_tags if _neg_tag_matches(nt["name"], title_desc_hay)]
+        # 学習された negative_tags（事前精製済み）に合致した場合は緩やかに減点し、合計上限 (1.0) を設ける
+        neg_hits = [nt for nt in neg_tags if _neg_tag_matches(nt["name"], hay)]
         neg_tag_penalty = min(1.0, sum(nt["weight"] * 0.25 for nt in neg_hits))
 
         u_doc = _to_unit_tfidf(doc_vecs[idx])
 
-        # 個別Liked番組との最大類似度 (MaxSim) と最も似た過去番組名を取得
+        # 個別Liked番組との最大類似度 (MaxSim・時間減衰付き) と最も似た過去番組名を取得
         # ※放送大学同士の定型文（「第○回」「放送大学」）だけで類似度が跳ねないよう、放送大学はタグ一致を重視
         best_sim = 0.0
         best_liked_title = ""
-        for l_title, u_l in unit_liked:
-            sim = _dot(u_doc, u_l)
+        for l_title, u_l, recency_factor in unit_liked:
+            sim = _dot(u_doc, u_l) * recency_factor
             if sim > best_sim:
                 best_sim = sim
                 best_liked_title = l_title
 
         max_neg_sim = max((_dot(u_doc, u_d) for u_d in unit_disliked), default=0.0)
 
-        series_hits = [s for s in fav_series if s["name"].lower() in hay]
+        title_only = c.get("title") or ""
+        series_hits = [s for s in fav_series if _keyword_in_text(s["name"], title_only)]
         tag_hits = [t for t in pos_tags if _pos_tag_matches(t["name"], hay)]
 
         series_boost = max((s["weight"] * 0.9 for s in series_hits), default=0.0)
@@ -831,6 +1230,8 @@ def rank_candidates_locally(
 
         # 放送大学は具体的な関心タグにヒットしていない場合、スコアを少し抑える
         ouj_penalty = 0.8 if ("放送大学" in ch and not tag_hits) else 0.0
+        # 視聴履歴（liked / disliked）から動的に計算されたジャンル親和度
+        genre_affinity = _genre_affinity(c.get("genre") or "")
         is_new = is_new_program(c)
         # 新番組ボーナスは強いNGタグに該当しない番組に対して加算
         new_boost = 0.95 if (is_new and "放送大学" not in ch and neg_tag_penalty < 0.75) else 0.0
@@ -840,6 +1241,7 @@ def rank_candidates_locally(
             - max_neg_sim * 5.0
             - neg_tag_penalty
             - ouj_penalty
+            + genre_affinity * 1.2
             + series_boost
             + tag_boost
             + new_boost
@@ -855,12 +1257,56 @@ def rank_candidates_locally(
         enriched["_best_liked_title"] = best_liked_title if best_sim >= 0.14 else ""
         scored_items.append((total_score, enriched))
 
+        if (
+            not series_hits
+            and not tag_hits
+            and neg_tag_penalty == 0
+            and "放送大学" not in ch
+            and genre_affinity >= 0.0
+            and best_sim >= max_neg_sim
+        ):
+            desc_str = c.get("description") or ""
+            explore_score = (
+                genre_affinity * 1.5
+                + (best_sim - max_neg_sim) * 3.0
+                + (1.0 if is_new else 0.0)
+                + (0.8 if c.get("is_ranked") else 0.0)
+                + min(0.5, len(desc_str) / 150.0)
+            )
+            explore_pool.append((explore_score, enriched))
+
     scored_items.sort(key=lambda x: x[0], reverse=True)
     ordered_all = [item for _s, item in scored_items]
 
-    # 放送大学は一次選別35件の中で最大2件までに制限し、他局の番組を広く確保する
-    capped = _apply_channel_cap(ordered_all, limit=limit, ouj_max=2, default_ch_max=8)
-    return capped
+    # 通常枠（約82%）＋探索枠（約18%：既存タグに縛られない新番組・ランキング注目番組）を確保
+    main_limit = max(1, int(limit * 0.82))
+    main_selected = _apply_channel_cap(
+        ordered_all, limit=main_limit, ouj_max=2, default_ch_max=7
+    )
+    selected_ids = {item["id"] for item in main_selected}
+    explore_needed = max(0, limit - len(main_selected))
+
+    explore_selected: list[dict[str, Any]] = []
+    if explore_needed > 0 and explore_pool:
+        explore_pool.sort(key=lambda x: x[0], reverse=True)
+        for _es, item in explore_pool:
+            if item["id"] in selected_ids:
+                continue
+            item["_is_explore"] = True
+            explore_selected.append(item)
+            selected_ids.add(item["id"])
+            if len(explore_selected) >= explore_needed:
+                break
+
+    combined = main_selected + explore_selected
+    if len(combined) < limit:
+        for item in ordered_all:
+            if item["id"] not in selected_ids:
+                combined.append(item)
+                selected_ids.add(item["id"])
+                if len(combined) >= limit:
+                    break
+    return combined
 
 
 def score_with_llm(
@@ -938,6 +1384,8 @@ def score_fallback_local(
     results: list[dict[str, Any]] = []
     for idx, c in enumerate(ranked_local):
         reasons: list[str] = []
+        if c.get("_is_explore"):
+            reasons.append("🔭 探索枠（新規開拓）")
         if is_new_program(c):
             reasons.append("新番組・初回放送")
         if c.get("_series_hits"):
@@ -1006,45 +1454,67 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
     if not api_key:
         raise RuntimeError("`.env` または環境変数に GEMINI_API_KEY が設定されていません。")
 
-    existing_series = normalize_weighted_list(config.get("favorite_series"))
-    existing_pos = normalize_weighted_list(config.get("positive_tags"))
-    existing_neg = sanitize_negative_tags(config.get("negative_tags"), liked=liked)
+    recent_liked = liked[-20:]
+    older_liked = liked[-65:-20]
+    recent_disliked = disliked[-20:]
+    older_disliked = disliked[-65:-20]
 
     lines = [
-        "以下はユーザーが過去に「見たい (Liked)」または「好みと違う (Disliked)」と分類したテレビ番組の履歴と、現在蓄積されているタグ一覧です。",
-        "単なる無限追記ではなく、**個別の具体的な判断を残しつつ、重要度の重み付け (weight: 1〜5) と新陳代謝（強化・減衰・整理）** を行って以下の4項目を出力してください：",
+        "以下はユーザーが過去に「見たい (Liked)」または「好みと違う (Disliked)」と分類したテレビ番組の履歴です。",
+        "過去の固定観念に縛られず、**直近の関心トレンドを最重視しつつ、新陳代謝（強化・減衰・入れ替え）** を行って以下の4項目をゼロから再抽出してください：",
         "",
         "1. five_rules: 全体の好みの境界線（5箇条）",
-        "   - ※注意: 個別のアニメやドラマ・バラエティを数件『好みと違う』にしただけで「アニメは避ける」「ドラマは避ける」のように大分類ジャンル全体を否定するルールを書かないこと。",
+        "   - ※注意: 個別番組を数件『好みと違う』にしただけで大分類ジャンル全体を否定する極端なルールを書かないこと。",
         "2. favorite_series: 『見たい』に含まれる番組のシリーズ名・枠名と重み(1〜5)。",
-        "   - 複数回選ばれている定番シリーズは weight=4〜5、1回選ばれたシリーズは weight=2〜3。",
-        "   - ※注意: 『放送大学』の個別講義名（例: 『知覚・認知心理学』『現代アメリカの政治と社会』等）はシリーズ枠ではないため favorite_series には入れず、positive_tags 側でテーマとして扱うこと。",
+        "   - ※絶対禁止: 一般ジャンル名や汎用的な一般名詞を favorite_series に入れてはいけない（必ず履歴中の固有番組シリーズ名にすること）。",
+        "   - 直近20件で複数回選ばれている定番シリーズは weight=4〜5、直近で選ばれていない古いシリーズは重みを下げ（weight=1〜3）自然減衰させること。",
+        "   - ※注意: 『放送大学』の個別講義名はシリーズ枠ではないため favorite_series には入れず、positive_tags 側でテーマとして扱うこと。",
         "   - 『好みと違う (Disliked)』に後から入ったシリーズは削除または減衰させること。",
         "3. positive_tags: 『見たい』の各番組から読み取れる具体的な関心キーワード・テーマ・人物名・監督名・企画要素と重み(1〜5)。※番組名や説明文と部分一致しやすいよう、余計な接尾語（〜番組、〜企画など）を省いた短いキーワードにすること。",
-        "   - 複数の番組に共通して現れる中核テーマ（例: 社会心理学、アメリカ政治、博物館、ものづくり、SFアクション等）は weight=4〜5 に強化する。",
-        "   - 1回だけ選ばれた個別具体的な固有名詞・トピックは消さずに weight=1〜2 として残す。",
+        "   - ※1語だけの広い一般名詞は避け、履歴のタイトルや概要に実際に登場する具体的なテーマ語・固有名詞・専門用語を抽出すること。",
+        "   - **直近20件** に現れる新しい関心テーマや、直近＋過去を通して複数回選ばれている中核テーマは weight=4〜5 に強化する。",
+        "   - 過去履歴（21〜65件前）にしか現れない古い要素は重みを抑え（weight=1〜3）、1回だけ選ばれた個別具体的な固有名詞・トピックは weight=1〜2 として残す。",
         "   - 『好みと違う (Disliked)』で否定された要素や、広すぎてノイズになる一般語は整理・除外する。",
-        "4. negative_tags: 『好みと違う』の各番組から読み取れる具体的な除外対象（特定の番組シリーズ名、または『通販』『幼児向け』『韓流時代劇』『ゴシップワイドショー』など狭い複合カテゴリ）と重み(1〜3)。",
-        "   - **絶対禁止**: 『アニメ』『ドラマ』『バラエティ』『映画』『音楽』『スポーツ』『ニュース』『情報』『趣味』『教養』のような大分類ジャンル名や、『料理』『旅』『トーク』『歴史』『経済』のような一般的な広い単語を入れてはいけない。",
-        "   - 個別のアニメやドラマをいくつか選ばなかったからといってジャンル全体のNG重みを増やさず、重みは原則 weight=1〜2（明確な通販・幼児枠などでも最大3）に抑えること。",
+        "4. negative_tags: 『好みと違う (Disliked)』に含まれる番組のタイトル・概要・サブジャンルに**実際に登場する**具体的なシリーズ名、サブジャンル名、または特徴的なキーワードと重み(1〜3)。",
+        "   - **重要**: 『〜向け』『〜系』のように履歴本文に存在しない架空の合成語を作らず、番組テキストに実在して候補照合できる具体的な語（番組シリーズ名・出演者/枠名・サブジャンル語など）を抽出すること。",
+        "   - **絶対禁止**: 大分類ジャンル名や、広すぎる一般名詞を入れてはいけない。",
+        "   - **直近20件** の『好みと違う』履歴を最重視し、古い履歴（21〜65件前）にしか現れない要素は重みを減衰させること（重みは原則 weight=1〜2、繰り返し除外されている明確な対象のみ最大3）。",
         "",
-        f"※現在の favorite_series: {format_weighted_tags(existing_series) or 'なし'}",
-        f"※現在の positive_tags: {format_weighted_tags(existing_pos) or 'なし'}",
-        f"※現在の negative_tags: {format_weighted_tags(existing_neg) or 'なし'}",
-        "",
-        "## 見たい (Liked)",
+        "## 1. 直近の「見たい (Liked)」履歴（最新最大20件・現在のトレンドとして最重視）",
     ]
-    for item in liked[-80:]:
+    for item in recent_liked:
         lines.append(
             f"- [{item.get('genre', '')}] {item.get('title', '')}: {item.get('description', '')}"
         )
 
+    if older_liked:
+        lines.append("")
+        lines.append(
+            "## 2. 過去の「見たい (Liked)」ベース履歴（21〜65件前・直近で選ばれていない要素は重みを減衰させること）"
+        )
+        for item in older_liked:
+            lines.append(
+                f"- [{item.get('genre', '')}] {item.get('title', '')}: {item.get('description', '')}"
+            )
+
     lines.append("")
-    lines.append("## 好みと違う (Disliked)")
-    for item in disliked[-80:]:
+    lines.append(
+        "## 3. 直近の「好みと違う (Disliked)」履歴（最新最大20件・現在の除外トレンドとして重視）"
+    )
+    for item in recent_disliked:
         lines.append(
             f"- [{item.get('genre', '')}] {item.get('title', '')}: {item.get('description', '')}"
         )
+
+    if older_disliked:
+        lines.append("")
+        lines.append(
+            "## 4. 過去の「好みと違う (Disliked)」ベース履歴（21〜65件前・直近で選ばれていない要素は減衰させること）"
+        )
+        for item in older_disliked:
+            lines.append(
+                f"- [{item.get('genre', '')}] {item.get('title', '')}: {item.get('description', '')}"
+            )
 
     client = genai.Client(api_key=api_key)
     response = _generate_structured(
@@ -1057,18 +1527,36 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
     summary_text = "\n".join(
         f"{idx}. {rule}" for idx, rule in enumerate(parsed.five_rules, start=1)
     )
+    merged_series_raw = (
+        [t.model_dump() for t in parsed.favorite_series]
+        + _extract_recurring_series_from_liked(liked)
+        + list(config.get("favorite_series") or [])
+    )
+    fav_series = _apply_recency_moving_average(
+        normalize_weighted_list(merged_series_raw),
+        liked,
+        is_series=True,
+    )
+    merged_pos_raw = [t.model_dump() for t in parsed.positive_tags] + list(
+        config.get("positive_tags") or []
+    )
+    pos_tags = _apply_recency_moving_average(
+        normalize_weighted_list(merged_pos_raw),
+        liked,
+        is_series=False,
+    )
+    merged_neg_raw = (
+        [t.model_dump() for t in parsed.negative_tags]
+        + _extract_recurring_series_from_liked(disliked)
+        + list(config.get("negative_tags") or [])
+    )
     return {
         "profile_summary": summary_text,
-        "favorite_series": normalize_weighted_list(
-            [t.model_dump() for t in parsed.favorite_series]
-        ),
-        "positive_tags": normalize_weighted_list(
-            [t.model_dump() for t in parsed.positive_series if hasattr(parsed, "positive_series")]
-            if False
-            else [t.model_dump() for t in parsed.positive_tags]
-        ),
+        "favorite_series": fav_series,
+        "positive_tags": pos_tags,
         "negative_tags": sanitize_negative_tags(
-            [t.model_dump() for t in parsed.negative_tags],
+            merged_neg_raw,
             liked=liked,
+            disliked=disliked,
         ),
     }
