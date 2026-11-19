@@ -16,7 +16,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from scraper import normalize_series_key
+from scraper import normalize_program_id, normalize_series_key
 
 ENV_PATH = Path(__file__).parent / ".env"
 
@@ -834,6 +834,24 @@ def is_paid_channel(channel_name: str) -> bool:
     return any(pk in norm_ch for pk in PAID_CHANNEL_KEYWORDS)
 
 
+def collect_disliked_pids(config: dict[str, Any]) -> set[str]:
+    """
+    disliked 履歴から有効な pid 集合を抽出する。
+    liked にも含まれる枠（午後ロー等のオムニバス枠）は誤除外を防ぐため対象外とする。
+    """
+    liked_pids = {
+        normalize_program_id(item.get("pid"))
+        for item in (config.get("liked") or [])
+        if normalize_program_id(item.get("pid"))
+    }
+    disliked_pids = {
+        normalize_program_id(item.get("pid"))
+        for item in (config.get("disliked") or [])
+        if normalize_program_id(item.get("pid"))
+    }
+    return disliked_pids - liked_pids
+
+
 def filter_unseen(
     programs: list[dict[str, Any]],
     seen_ids: list[str],
@@ -841,11 +859,12 @@ def filter_unseen(
     exclude_paid_channels: bool = True,
     evaluated_titles: set[str] | None = None,
     disliked_titles: set[str] | None = None,
+    disliked_pids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     評価済み番組 (seen_ids および evaluated_titles の完全一致別枠放送)、
-    過去に Dislike したシリーズの別話数、有料チャンネル、除外キーワード、
-    および同一シリーズ複数話の重複（1シリーズ1件に統合）をフィルタする。
+    過去に Dislike したシリーズ（pid / シリーズ名）の別枠・別話数、有料チャンネル、
+    除外キーワード、および同一番組（同一 pid / 同一シリーズ）の重複（本編・長尺枠1件に統合）をフィルタする。
     """
     seen_set = set(seen_ids)
     ev_titles = {
@@ -858,12 +877,18 @@ def filter_unseen(
         for t in (disliked_titles or set())
         if t and len(normalize_series_key(t)) >= 3
     }
+    disliked_pid_set = {
+        normalize_program_id(p)
+        for p in (disliked_pids or set())
+        if normalize_program_id(p)
+    }
     ex_words = [
         unicodedata.normalize("NFKC", kw).strip().lower()
         for kw in (exclude_keywords or [])
         if kw and kw.strip()
     ]
     filtered: list[dict[str, Any]] = []
+    seen_pid_idx: dict[str, int] = {}
     seen_series_in_batch: set[str] = set()
 
     for p in programs:
@@ -874,10 +899,12 @@ def filter_unseen(
         if norm_title and norm_title in ev_titles:
             continue
 
+        pid = normalize_program_id(p.get("pid"))
+        if pid and pid in disliked_pid_set:
+            continue
+
         s_key = normalize_series_key(raw_t)
         if s_key and s_key in disliked_series_keys:
-            continue
-        if s_key and s_key in seen_series_in_batch:
             continue
 
         ch = p.get("channel", "")
@@ -894,6 +921,18 @@ def filter_unseen(
             if any(ew in haystack for ew in ex_words):
                 continue
 
+        if pid and pid in seen_pid_idx:
+            prev_idx = seen_pid_idx[pid]
+            if int(p.get("duration") or 0) > int(filtered[prev_idx].get("duration") or 0):
+                filtered[prev_idx] = p
+                if s_key:
+                    seen_series_in_batch.add(s_key)
+            continue
+        if s_key and s_key in seen_series_in_batch:
+            continue
+
+        if pid:
+            seen_pid_idx[pid] = len(filtered)
         if s_key:
             seen_series_in_batch.add(s_key)
         filtered.append(p)
@@ -1424,6 +1463,7 @@ def recommend_programs(
         for item in (config.get("disliked") or [])
         if item.get("title")
     }
+    disliked_pids = collect_disliked_pids(config)
     unseen = filter_unseen(
         programs,
         config.get("seen_ids", []),
@@ -1431,6 +1471,7 @@ def recommend_programs(
         exclude_paid_channels=bool(config.get("exclude_paid_channels", True)),
         evaluated_titles=evaluated_titles,
         disliked_titles=disliked_titles,
+        disliked_pids=disliked_pids,
     )
     kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
     llm_matches = score_with_llm(remaining, config, top_k=top_k)

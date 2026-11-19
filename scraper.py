@@ -131,6 +131,14 @@ def clean_title(raw_title: str) -> str:
     return text
 
 
+def normalize_program_id(raw_pid: Any) -> str:
+    """EPG の pid 属性を有効な番組シリーズIDに正規化する（未割当の '-1' / '0' は空文字扱い）。"""
+    pid = str(raw_pid or "").strip()
+    if not pid or pid in ("0", "-1"):
+        return ""
+    return pid
+
+
 def normalize_series_key(cleaned_title: str) -> str:
     """同一番組・再放送・帯番組・連続ドラマ一挙放送の重複判定用キーを生成する。"""
     base = unicodedata.normalize("NFKC", cleaned_title)
@@ -203,6 +211,7 @@ class BangumiScraper:
         date_strs: list[str],
         step_cb: Callable[[str], None] | None = None,
         time_map: dict[str, tuple[str, int]] | None = None,
+        pid_map: dict[str, str] | None = None,
     ) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
         """
         地上波・BSのEPGページから
@@ -225,14 +234,24 @@ class BangumiScraper:
                     f"/epg/td?broad_cast_date={d_str}&ggm_group_id={self.ggm_group_id}"
                 )
                 self._extract_epg_data(
-                    html, desc_map, epg_programs_by_date[d_str], include_sports, time_map
+                    html,
+                    desc_map,
+                    epg_programs_by_date[d_str],
+                    include_sports,
+                    time_map,
+                    pid_map,
                 )
             if "bs" in self.broadcast_types:
                 if step_cb:
                     step_cb(f"番組表(BS {fmt_d})を取得中...")
                 html = self._get(f"/epg/bs?broad_cast_date={d_str}")
                 self._extract_epg_data(
-                    html, desc_map, epg_programs_by_date[d_str], include_sports, time_map
+                    html,
+                    desc_map,
+                    epg_programs_by_date[d_str],
+                    include_sports,
+                    time_map,
+                    pid_map,
                 )
         return desc_map, epg_programs_by_date
 
@@ -243,6 +262,7 @@ class BangumiScraper:
         program_list: list[dict[str, Any]],
         include_sports: bool,
         time_map: dict[str, tuple[str, int]] | None = None,
+        pid_map: dict[str, str] | None = None,
     ) -> None:
         soup = BeautifulSoup(html, "html.parser")
         ch_els = soup.select("#ch_area li.topmost")
@@ -259,6 +279,10 @@ class BangumiScraper:
                 ev_id = href.split("?")[0].rstrip("/").split("/")[-1]
                 if not ev_id:
                     continue
+
+                pid = normalize_program_id(li.get("pid", ""))
+                if pid and pid_map is not None:
+                    pid_map[ev_id] = pid
 
                 det_el = a.select_one("p.program_detail")
                 desc_text = det_el.get_text(" ", strip=True) if det_el else ""
@@ -310,6 +334,7 @@ class BangumiScraper:
                 program_list.append(
                     {
                         "id": ev_id,
+                        "pid": pid,
                         "title": cleaned,
                         "raw_title": raw_title,
                         "datetime": format_epg_datetime(s_attr),
@@ -490,8 +515,9 @@ class BangumiScraper:
                 on_progress(current_step, max(1, total_steps), desc)
 
         time_map: dict[str, tuple[str, int]] = {}
+        pid_map: dict[str, str] = {}
         epg_descs, epg_programs_by_date = self.fetch_epg_descriptions_and_programs(
-            date_strs, step_cb=_step_cb, time_map=time_map
+            date_strs, step_cb=_step_cb, time_map=time_map, pid_map=pid_map
         )
 
         ranked_items: list[dict[str, Any]] = []
@@ -506,7 +532,7 @@ class BangumiScraper:
         for p_str in past_strs:
             past_items.extend(epg_programs_by_date.get(p_str, []))
 
-        # IDによるマージ（ランキングフラグの引き継ぎ）
+        # IDによるマージ（ランキングフラグ・EPGメタの引き継ぎ）
         by_id: dict[str, dict[str, Any]] = {}
         for item in ranked_items + genre_items + past_items:
             ev_id = item["id"]
@@ -515,34 +541,51 @@ class BangumiScraper:
                     by_id[ev_id]["is_ranked"] = True
                 if item.get("is_new"):
                     by_id[ev_id]["is_new"] = True
+                if not by_id[ev_id].get("pid"):
+                    by_id[ev_id]["pid"] = normalize_program_id(
+                        item.get("pid") or pid_map.get(ev_id, "")
+                    )
             else:
                 if not item.get("description"):
                     item["description"] = epg_descs.get(ev_id, "")
                 if ev_id in time_map:
                     item["start_time"], item["duration"] = time_map[ev_id]
+                if not item.get("pid") and ev_id in pid_map:
+                    item["pid"] = pid_map[ev_id]
                 by_id[ev_id] = item
 
-        # 再放送・帯番組・同一番組の重複排除（ランキング掲載または初回放送を優先）
+        # 再放送・帯番組・同一番組の重複排除（同一 pid / 同一シリーズは本編・長尺枠を優先して1件に統合）
+        seen_pids: set[str] = set()
         seen_series: set[str] = set()
         deduped: list[dict[str, Any]] = []
 
-        # ランキング掲載番組を先に処理して優先的に残す
+        # 再放送でない本編 ＞ 放送時間が長い枠（事前番宣より本編を優先） ＞ ランキング掲載 の順で優先
         sorted_items = sorted(
             by_id.values(),
-            key=lambda x: (not x["is_ranked"], x.get("is_rerun", False)),
+            key=lambda x: (
+                bool(x.get("is_rerun", False)),
+                -int(x.get("duration") or 0),
+                not bool(x["is_ranked"]),
+            ),
         )
 
         for item in sorted_items:
-            # 放送大学の講義やミニニュース帯番組、明らかな再放送の重複を整理
+            # 同一 pid（EPGの公式シリーズID）や同一シリーズ名の重複（事前番宣・再放送・帯番組）を1件に整理
+            pid = normalize_program_id(item.get("pid"))
+            if pid and pid in seen_pids:
+                continue
             series_key = normalize_series_key(item["title"])
             if series_key in seen_series:
                 continue
+            if pid:
+                seen_pids.add(pid)
             seen_series.add(series_key)
 
             # 出力スキーマを SPEC.md に合わせる
             deduped.append(
                 {
                     "id": item["id"],
+                    "pid": pid,
                     "title": item["title"],
                     "datetime": item["datetime"],
                     "start_time": item.get("start_time", ""),

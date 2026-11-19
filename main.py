@@ -4,7 +4,10 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
+import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +18,12 @@ if _VENV_PYTHON.exists() and Path(sys.prefix).resolve() != _VENV_DIR.resolve():
 
 
 from prompt_toolkit.application import Application
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import HSplit, Layout, Window
-from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.panel import Panel
@@ -40,6 +46,7 @@ from nasne import (
     reserve_program,
 )
 from recommender import (
+    collect_disliked_pids,
     extract_keyword_matches,
     filter_unseen,
     format_weighted_tags,
@@ -49,7 +56,7 @@ from recommender import (
     score_fallback_local,
     summarize_profile,
 )
-from scraper import CACHE_DIR, BangumiScraper
+from scraper import CACHE_DIR, BangumiScraper, normalize_program_id
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
 MAX_SEEN_IDS = 500
@@ -143,17 +150,115 @@ def display_recommendations(
     console.print(table)
 
 
+def _get_clipboard_text() -> str:
+    """macOS クリップボード (`pbpaste`) からキーワード候補になり得る短い選択文字列を取得する。"""
+    try:
+        res = subprocess.run(
+            ["pbpaste"],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+    except Exception:
+        return ""
+    if res.returncode != 0 or not res.stdout:
+        return ""
+    raw = res.stdout
+    if raw.count("\n") > 2:
+        return ""
+    text = re.sub(r"\s+", " ", raw.strip())
+    if not (1 <= len(text) <= 80) or text.startswith(("http://", "https://")):
+        return ""
+    return text
+
+
+def _extract_short_series_title(raw_title: str) -> str:
+    """番組タイトルから話数やサブタイトルを除いた短いシリーズ枠名を抽出する。"""
+    base = unicodedata.normalize("NFKC", raw_title)
+    base = re.sub(
+        r"^(?:中国|韓国|韓流|華流|海外|アジア|時代劇|ドラマ|アニメ|映画)[◇▽▼・\s　]+",
+        "",
+        base,
+    )
+    base = re.sub(
+        r"(\s*[#♯]\d+.*|\s*第\d+[話回集節章].*|\s*\(\d+\).*|\s*\((?:字幕|吹替|二か国語|全\d+).*|\s+[▽▼◇].*)$",
+        "",
+        base,
+    )
+    parts = re.split(r"[\s　▽▼◇【「『〜～]", base, maxsplit=1)
+    head = re.sub(r"[\s　]*選$", "", parts[0].strip()).strip()
+    return head if len(head) >= 2 else raw_title.strip()
+
+
+def _build_keyword_candidates(
+    cur_p: dict[str, Any],
+    all_picks: list[dict[str, Any]],
+    initial_clip: str,
+) -> list[str]:
+    """
+    インラインキーワード入力の初期値・Tab切替候補を生成する。
+    起動中に新しくコピーされた文字列、または一覧内の文面に一致するクリップボード文字列があれば最優先にする。
+    """
+    curr_clip = _get_clipboard_text()
+    short_title = _extract_short_series_title(cur_p.get("title", ""))
+    full_title = (cur_p.get("title") or "").strip()
+    channel = (cur_p.get("channel") or "").strip()
+
+    clip_is_selected = False
+    if curr_clip:
+        if curr_clip != initial_clip:
+            clip_is_selected = True
+        else:
+            clip_low = curr_clip.lower()
+            for p in all_picks:
+                hay = " ".join(
+                    str(p.get(k) or "")
+                    for k in ("title", "description", "channel", "genre", "reason")
+                ).lower()
+                if clip_low in hay:
+                    clip_is_selected = True
+                    break
+
+    raw_candidates = (
+        [curr_clip, short_title, full_title, channel]
+        if clip_is_selected
+        else [short_title, full_title, channel] + ([curr_clip] if curr_clip else [])
+    )
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
+        c = cand.strip()
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        deduped.append(c)
+    return deduped
+
+
 def prompt_tristate_feedback(
     picks: list[dict[str, Any]],
     res_index: NasneReservationIndex | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, str] | None:
     """
     1つの一覧画面上で、各番組に対して「〇 選ぶ」「● 録画（選ぶ＋nasne予約）」「× いらない」「ー スルー（初期値）」を
-    直感的に切り替えられる対話UI。
+    直感的に切り替えられる対話UI。さらに起動中に選択テキスト（クリップボード/カーソル番組）から優先・NGキーワードを追加できる。
     戻り値: {program_id: "like" | "record" | "dislike" | "skip"}、キャンセル時は None。
     """
     states: list[str] = ["skip"] * len(picks)
     cursor = 0
+    initial_clip = _get_clipboard_text()
+    input_mode: str | None = None
+    candidate_words: list[str] = []
+    candidate_idx = 0
+    status_msg = ""
+    status_style = "class:status_ok"
+    input_buffer = Buffer(multiline=False)
+    is_list_mode = Condition(lambda: input_mode is None)
+    is_input_mode = Condition(lambda: input_mode is not None)
+
     cycle_next = {
         "skip": "like",
         "like": "dislike",
@@ -179,7 +284,7 @@ def prompt_tristate_feedback(
             (
                 "class:header",
                 f"📝 フィードバック選択 (全{len(picks)}件) "
-                "([↑/↓]移動  [Space/←/→]切替  [o]〇選ぶ  [r]●録画予約  [x]×いらない  [-]ースルー  [Enter]確定  [q]中断)\n\n",
+                "([↑/↓]移動  [Space/←/→]切替  [o]〇選ぶ  [r]●録画予約  [x]×いらない  [-]ースルー  [p]優先語追加  [n]NG語追加  [Enter]確定  [q]中断)\n\n",
             )
         ]
         # 件数が多い場合もターミナル高さを超えないよう、カーソル周辺（最大16行）をスライド表示
@@ -251,60 +356,169 @@ def prompt_tristate_feedback(
                 f"\n現在の選択状況:  〇 選ぶ: {like_cnt}件 (うち ● 録画予約: {rec_cnt}件)  /  × いらない: {dislike_cnt}件  /  ー スルー: {skip_cnt}件",
             )
         )
+        if status_msg:
+            frags.append((status_style, f"\n   {status_msg}"))
         return frags
+
+    def get_input_prompt_fragments() -> list[tuple[str, str]]:
+        if input_mode == "exclude_keywords":
+            return [
+                (
+                    "class:input_label_neg",
+                    " 🚫 NGキーワード追加 ([Enter]確定 [Tab]候補切替 [Esc]戻る): ",
+                )
+            ]
+        return [
+            (
+                "class:input_label_pos",
+                " ➕ 優先キーワード追加 ([Enter]確定 [Tab]候補切替 [Esc]戻る): ",
+            )
+        ]
+
+    main_window = Window(content=FormattedTextControl(get_fragments))
+    input_buffer_window = Window(
+        content=BufferControl(buffer=input_buffer),
+        height=1,
+        style="class:input_box",
+    )
+    input_bar = ConditionalContainer(
+        content=HSplit(
+            [
+                Window(height=1),
+                VSplit(
+                    [
+                        Window(
+                            content=FormattedTextControl(get_input_prompt_fragments),
+                            dont_extend_width=True,
+                            height=1,
+                        ),
+                        input_buffer_window,
+                    ]
+                ),
+            ]
+        ),
+        filter=is_input_mode,
+    )
 
     kb = KeyBindings()
 
-    @kb.add("up")
-    @kb.add("k")
+    @kb.add("up", filter=is_list_mode)
+    @kb.add("k", filter=is_list_mode)
     def _up(_event: Any) -> None:
         nonlocal cursor
         cursor = (cursor - 1) % len(picks)
 
-    @kb.add("down")
-    @kb.add("j")
+    @kb.add("down", filter=is_list_mode)
+    @kb.add("j", filter=is_list_mode)
     def _down(_event: Any) -> None:
         nonlocal cursor
         cursor = (cursor + 1) % len(picks)
 
-    @kb.add("space")
-    @kb.add("right")
-    @kb.add("l")
+    @kb.add("space", filter=is_list_mode)
+    @kb.add("right", filter=is_list_mode)
+    @kb.add("l", filter=is_list_mode)
     def _cycle_forward(_event: Any) -> None:
         states[cursor] = cycle_next[states[cursor]]
 
-    @kb.add("left")
-    @kb.add("h")
+    @kb.add("left", filter=is_list_mode)
+    @kb.add("h", filter=is_list_mode)
     def _cycle_backward(_event: Any) -> None:
         states[cursor] = cycle_prev[states[cursor]]
 
-    @kb.add("o")
-    @kb.add("1")
+    @kb.add("o", filter=is_list_mode)
+    @kb.add("1", filter=is_list_mode)
     def _set_like(_event: Any) -> None:
         states[cursor] = "like"
 
-    @kb.add("r")
+    @kb.add("r", filter=is_list_mode)
     def _toggle_record(_event: Any) -> None:
         states[cursor] = "like" if states[cursor] == "record" else "record"
 
-    @kb.add("x")
-    @kb.add("2")
+    @kb.add("x", filter=is_list_mode)
+    @kb.add("2", filter=is_list_mode)
     def _set_dislike(_event: Any) -> None:
         states[cursor] = "dislike"
 
-    @kb.add("-")
-    @kb.add("s")
-    @kb.add("0")
+    @kb.add("-", filter=is_list_mode)
+    @kb.add("s", filter=is_list_mode)
+    @kb.add("0", filter=is_list_mode)
     def _set_skip(_event: Any) -> None:
         states[cursor] = "skip"
 
-    @kb.add("enter")
+    def _open_keyword_input(mode: str, event: Any) -> None:
+        nonlocal input_mode, candidate_words, candidate_idx
+        candidate_words = _build_keyword_candidates(picks[cursor], picks, initial_clip)
+        candidate_idx = 0
+        initial_word = candidate_words[0] if candidate_words else ""
+        input_buffer.document = Document(
+            text=initial_word, cursor_position=len(initial_word)
+        )
+        input_mode = mode
+        event.app.layout.focus(input_buffer_window)
+
+    @kb.add("p", filter=is_list_mode)
+    @kb.add("+", filter=is_list_mode)
+    def _open_priority_keyword(event: Any) -> None:
+        _open_keyword_input("keywords", event)
+
+    @kb.add("n", filter=is_list_mode)
+    @kb.add("e", filter=is_list_mode)
+    def _open_ng_keyword(event: Any) -> None:
+        _open_keyword_input("exclude_keywords", event)
+
+    @kb.add("tab", filter=is_input_mode)
+    def _cycle_keyword_candidate(_event: Any) -> None:
+        nonlocal candidate_words, candidate_idx
+        candidate_words = _build_keyword_candidates(picks[cursor], picks, initial_clip)
+        if not candidate_words:
+            return
+        candidate_idx = (candidate_idx + 1) % len(candidate_words)
+        word = candidate_words[candidate_idx]
+        input_buffer.document = Document(text=word, cursor_position=len(word))
+
+    @kb.add("enter", filter=is_input_mode)
+    def _commit_keyword_input(event: Any) -> None:
+        nonlocal input_mode, status_msg, status_style
+        word = input_buffer.text.strip()
+        mode = input_mode
+        input_mode = None
+        event.app.layout.focus(main_window)
+        if not word or mode is None or config is None:
+            return
+
+        label = "優先キーワード" if mode == "keywords" else "NGキーワード"
+        words: list[str] = config.setdefault(mode, [])
+        if any(str(w).strip().lower() == word.lower() for w in words):
+            status_msg = f"⚠ {label}「{word}」は既に登録されています"
+            status_style = "class:status_warn"
+        else:
+            words.append(word)
+            save_config(config)
+            status_msg = f"✔ {label}「{word}」を追加・保存しました！"
+            status_style = "class:status_ok"
+
+        cur_text = (
+            f"{picks[cursor].get('title', '')} "
+            f"{picks[cursor].get('description', '')} "
+            f"{picks[cursor].get('channel', '')}"
+        ).lower()
+        if word.lower() in cur_text and states[cursor] == "skip":
+            states[cursor] = "dislike" if mode == "exclude_keywords" else "like"
+
+    @kb.add("escape", filter=is_input_mode)
+    @kb.add("c-c", filter=is_input_mode)
+    def _cancel_keyword_input(event: Any) -> None:
+        nonlocal input_mode
+        input_mode = None
+        event.app.layout.focus(main_window)
+
+    @kb.add("enter", filter=is_list_mode)
     def _accept(event: Any) -> None:
         event.app.exit(result={p["id"]: states[i] for i, p in enumerate(picks)})
 
-    @kb.add("c-c")
-    @kb.add("q")
-    @kb.add("escape")
+    @kb.add("c-c", filter=is_list_mode)
+    @kb.add("q", filter=is_list_mode)
+    @kb.add("escape", filter=is_list_mode)
     def _cancel(event: Any) -> None:
         event.app.exit(result=None)
 
@@ -326,11 +540,16 @@ def prompt_tristate_feedback(
             "detail_desc": "ansigray",
             "detail_reason": "italic ansicyan",
             "summary": "bold yellow",
+            "status_ok": "bold ansigreen",
+            "status_warn": "bold ansiyellow",
+            "input_label_pos": "bold ansicyan",
+            "input_label_neg": "bold ansired",
+            "input_box": "bold white underline",
         }
     )
 
     app: Application[dict[str, str] | None] = Application(
-        layout=Layout(HSplit([Window(content=FormattedTextControl(get_fragments))])),
+        layout=Layout(HSplit([main_window, input_bar])),
         key_bindings=kb,
         style=style,
         full_screen=False,
@@ -353,7 +572,7 @@ def interactive_feedback(
 
     nasnes, res_index = build_reservation_index(config)
 
-    result = prompt_tristate_feedback(picks, res_index=res_index)
+    result = prompt_tristate_feedback(picks, res_index=res_index, config=config)
     if result is None:
         console.print("[yellow]キャンセルされました（設定は変更されていません）。[/yellow]")
         return False, 0
@@ -364,10 +583,12 @@ def interactive_feedback(
     disliked_count = 0
 
     for p in picks:
-        pid = p["id"]
-        choice = result.get(pid, "skip")
+        ev_id = p["id"]
+        prog_pid = normalize_program_id(p.get("pid"))
+        choice = result.get(ev_id, "skip")
         entry = {
-            "id": pid,
+            "id": ev_id,
+            "pid": prog_pid,
             "title": p.get("title", ""),
             "genre": p.get("genre", ""),
             "datetime": p.get("datetime", ""),
@@ -383,18 +604,19 @@ def interactive_feedback(
             if choice == "record":
                 record_targets.append((p, entry))
         elif choice == "dislike":
-            config["disliked"].append(
-                {
-                    "title": p.get("title", ""),
-                    "genre": p.get("genre", ""),
-                    "description": (p.get("description") or "")[:100],
-                    "selected_at": today_str,
-                }
-            )
+            dislike_entry: dict[str, Any] = {
+                "title": p.get("title", ""),
+                "genre": p.get("genre", ""),
+                "description": (p.get("description") or "")[:100],
+                "selected_at": today_str,
+            }
+            if prog_pid:
+                dislike_entry["pid"] = prog_pid
+            config["disliked"].append(dislike_entry)
             disliked_count += 1
 
-        if pid not in config["seen_ids"]:
-            config["seen_ids"].append(pid)
+        if ev_id not in config["seen_ids"]:
+            config["seen_ids"].append(ev_id)
 
     config["seen_ids"] = config["seen_ids"][-MAX_SEEN_IDS:]
     config["last_checked_date"] = checked_date_str or today_str
@@ -715,6 +937,7 @@ def _run_single_window(
         for item in (config.get("disliked") or [])
         if item.get("title")
     }
+    disliked_pids = collect_disliked_pids(config)
 
     if args.fast:
         unseen = filter_unseen(
@@ -724,6 +947,7 @@ def _run_single_window(
             exclude_paid_channels=exclude_paid,
             evaluated_titles=evaluated_titles,
             disliked_titles=disliked_titles,
+            disliked_pids=disliked_pids,
         )
         kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
         picks = kw_matches + score_fallback_local(remaining, config, top_k=effective_limit)
@@ -743,6 +967,7 @@ def _run_single_window(
                 exclude_paid_channels=exclude_paid,
                 evaluated_titles=evaluated_titles,
                 disliked_titles=disliked_titles,
+                disliked_pids=disliked_pids,
             )
             kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
             fallback = score_fallback_local(remaining, config, top_k=effective_limit)
