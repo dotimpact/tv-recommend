@@ -8,6 +8,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 import httpx
 from bs4 import BeautifulSoup
@@ -602,6 +603,108 @@ class BangumiScraper:
             json.dump(deduped, f, ensure_ascii=False, indent=2)
 
         return deduped
+
+    def search_programs(
+        self,
+        query: str,
+        include_all_channels: bool = False,
+    ) -> list[dict[str, Any]]:
+        """
+        bangumi.org の番組検索 (/fetch_search_content/) から番組名・キーワードに一致する放送予定を取得する。
+        include_all_channels=False の場合は config["broadcast_types"] の放送波のみに絞り込む。
+        """
+        q = query.strip()
+        if not q:
+            return []
+
+        allowed_si: set[str] | None = None
+        if not include_all_channels:
+            allowed_si = {
+                BROADCAST_TYPE_TO_SITYPE[bt]
+                for bt in self.broadcast_types
+                if bt in BROADCAST_TYPE_TO_SITYPE
+            }
+            if not allowed_si:
+                allowed_si = {"3", "1"}
+
+        qs = urlencode({"q": q, "type": "tv"})
+        html = self._get(
+            f"/fetch_search_content/?{qs}",
+            extra_headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        soup = BeautifulSoup(html, "html.parser")
+
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for li in soup.select("li.block"):
+            if allowed_si is not None:
+                raw_si = li.get("type_si", "")
+                try:
+                    si_list = json.loads(raw_si) if raw_si else []
+                    si_set = {str(x) for x in si_list}
+                except (ValueError, TypeError):
+                    si_set = set()
+                if si_set and not (si_set & allowed_si):
+                    continue
+
+            a = li.select_one('a[href^="/tv_events/"]')
+            if not a:
+                continue
+            href = a.get("href", "")
+            ev_id = href.split("?")[0].rstrip("/").split("/")[-1]
+            if not ev_id or ev_id in seen_ids:
+                continue
+
+            pid = ""
+            meta_title = ""
+            raw_dc = a.get("data-content", "")
+            if raw_dc:
+                try:
+                    dc = json.loads(raw_dc)
+                    pid = normalize_program_id(dc.get("programId"))
+                    meta_title = str(dc.get("title") or "")
+                except (ValueError, TypeError):
+                    pass
+
+            genre_el = li.select_one(".box-2 p.nomal")
+            genre_text = genre_el.get_text(" ", strip=True) if genre_el else ""
+
+            rep_els = li.select(".box-2 p.repletion")
+            raw_title = (
+                rep_els[0].get_text(" ", strip=True)
+                if len(rep_els) >= 1
+                else meta_title
+            )
+            if not raw_title:
+                continue
+            supp_text = rep_els[1].get_text(" ", strip=True) if len(rep_els) >= 2 else ""
+            dt_str, channel = parse_supplement(supp_text)
+
+            is_rerun = bool(RERUN_PATTERN.search(raw_title))
+            is_new = bool(NEW_PATTERN.search(raw_title)) and not is_rerun
+            cleaned = clean_title(raw_title)
+
+            seen_ids.add(ev_id)
+            results.append(
+                {
+                    "id": ev_id,
+                    "pid": pid,
+                    "title": cleaned,
+                    "raw_title": raw_title,
+                    "datetime": dt_str,
+                    "start_time": "",
+                    "duration": 0,
+                    "channel": channel,
+                    "genre": genre_text,
+                    "description": "",
+                    "is_ranked": False,
+                    "is_rerun": is_rerun,
+                    "is_new": is_new,
+                }
+            )
+
+        return results
 
     def close(self) -> None:
         self.client.close()

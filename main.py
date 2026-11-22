@@ -195,6 +195,7 @@ def _build_keyword_candidates(
     cur_p: dict[str, Any],
     all_picks: list[dict[str, Any]],
     initial_clip: str,
+    extra_candidates: list[str] | None = None,
 ) -> list[str]:
     """
     インラインキーワード入力の初期値・Tab切替候補を生成する。
@@ -204,6 +205,7 @@ def _build_keyword_candidates(
     short_title = _extract_short_series_title(cur_p.get("title", ""))
     full_title = (cur_p.get("title") or "").strip()
     channel = (cur_p.get("channel") or "").strip()
+    extras = [w.strip() for w in (extra_candidates or []) if w and w.strip()]
 
     clip_is_selected = False
     if curr_clip:
@@ -221,9 +223,9 @@ def _build_keyword_candidates(
                     break
 
     raw_candidates = (
-        [curr_clip, short_title, full_title, channel]
+        [curr_clip, *extras, short_title, full_title, channel]
         if clip_is_selected
-        else [short_title, full_title, channel] + ([curr_clip] if curr_clip else [])
+        else [*extras, short_title, full_title, channel] + ([curr_clip] if curr_clip else [])
     )
 
     deduped: list[str] = []
@@ -241,6 +243,8 @@ def prompt_tristate_feedback(
     picks: list[dict[str, Any]],
     res_index: NasneReservationIndex | None = None,
     config: dict[str, Any] | None = None,
+    header_title: str | None = None,
+    extra_keyword_candidates: list[str] | None = None,
 ) -> dict[str, str] | None:
     """
     1つの一覧画面上で、各番組に対して「〇 選ぶ」「● 録画（選ぶ＋nasne予約）」「× いらない」「ー スルー（初期値）」を
@@ -280,10 +284,11 @@ def prompt_tristate_feedback(
                 reserved_map[idx] = n_name
 
     def get_fragments() -> list[tuple[str, str]]:
+        title_prefix = header_title or "📝 フィードバック選択"
         frags: list[tuple[str, str]] = [
             (
                 "class:header",
-                f"📝 フィードバック選択 (全{len(picks)}件) "
+                f"{title_prefix} (全{len(picks)}件) "
                 "([↑/↓]移動  [Space/←/→]切替  [o]〇選ぶ  [r]●録画予約  [x]×いらない  [-]ースルー  [p]優先語追加  [n]NG語追加  [Enter]確定  [q]中断)\n\n",
             )
         ]
@@ -320,9 +325,10 @@ def prompt_tristate_feedback(
 
             row_style = "class:row_cur" if is_cur else "class:row"
             new_tag = "[新] " if is_new_program(p) else ""
+            rerun_tag = "[再] " if p.get("is_rerun") else ""
             res_tag = f"[予約済:{reserved_map[idx]}] " if idx in reserved_map else ""
             line_text = (
-                f" [{idx + 1:02d}] {res_tag}{new_tag}{p.get('title', '')} "
+                f" [{idx + 1:02d}] {res_tag}{new_tag}{rerun_tag}{p.get('title', '')} "
                 f"({p.get('datetime', '')} / {p.get('channel', '')})\n"
             )
             frags.append((row_style, pointer))
@@ -349,7 +355,8 @@ def prompt_tristate_feedback(
             )
         )
         frags.append(("class:detail_desc", f"   {desc}\n"))
-        frags.append(("class:detail_reason", f"   💡 {reason}\n"))
+        if reason:
+            frags.append(("class:detail_reason", f"   💡 {reason}\n"))
         frags.append(
             (
                 "class:summary",
@@ -447,7 +454,9 @@ def prompt_tristate_feedback(
 
     def _open_keyword_input(mode: str, event: Any) -> None:
         nonlocal input_mode, candidate_words, candidate_idx
-        candidate_words = _build_keyword_candidates(picks[cursor], picks, initial_clip)
+        candidate_words = _build_keyword_candidates(
+            picks[cursor], picks, initial_clip, extra_candidates=extra_keyword_candidates
+        )
         candidate_idx = 0
         initial_word = candidate_words[0] if candidate_words else ""
         input_buffer.document = Document(
@@ -469,7 +478,9 @@ def prompt_tristate_feedback(
     @kb.add("tab", filter=is_input_mode)
     def _cycle_keyword_candidate(_event: Any) -> None:
         nonlocal candidate_words, candidate_idx
-        candidate_words = _build_keyword_candidates(picks[cursor], picks, initial_clip)
+        candidate_words = _build_keyword_candidates(
+            picks[cursor], picks, initial_clip, extra_candidates=extra_keyword_candidates
+        )
         if not candidate_words:
             return
         candidate_idx = (candidate_idx + 1) % len(candidate_words)
@@ -561,6 +572,13 @@ def interactive_feedback(
     picks: list[dict[str, Any]],
     config: dict[str, Any],
     checked_date_str: str | None = None,
+    *,
+    update_last_checked: bool = True,
+    mark_skipped_as_seen: bool = True,
+    header_title: str | None = None,
+    extra_keyword_candidates: list[str] | None = None,
+    nasnes: list[dict[str, str]] | None = None,
+    res_index: NasneReservationIndex | None = None,
 ) -> tuple[bool, int]:
     """
     フィードバックを保存する。
@@ -570,9 +588,16 @@ def interactive_feedback(
         console.print("[yellow]表示できるおすすめ番組がありませんでした。[/yellow]")
         return False, 0
 
-    nasnes, res_index = build_reservation_index(config)
+    if nasnes is None or res_index is None:
+        nasnes, res_index = build_reservation_index(config)
 
-    result = prompt_tristate_feedback(picks, res_index=res_index, config=config)
+    result = prompt_tristate_feedback(
+        picks,
+        res_index=res_index,
+        config=config,
+        header_title=header_title,
+        extra_keyword_candidates=extra_keyword_candidates,
+    )
     if result is None:
         console.print("[yellow]キャンセルされました（設定は変更されていません）。[/yellow]")
         return False, 0
@@ -615,11 +640,12 @@ def interactive_feedback(
             config["disliked"].append(dislike_entry)
             disliked_count += 1
 
-        if ev_id not in config["seen_ids"]:
+        if (mark_skipped_as_seen or choice != "skip") and ev_id not in config["seen_ids"]:
             config["seen_ids"].append(ev_id)
 
     config["seen_ids"] = config["seen_ids"][-MAX_SEEN_IDS:]
-    config["last_checked_date"] = checked_date_str or today_str
+    if update_last_checked:
+        config["last_checked_date"] = checked_date_str or today_str
     save_config(config)
 
     skip_count = len(picks) - liked_count - disliked_count
@@ -1479,6 +1505,262 @@ def cmd_record(args: argparse.Namespace) -> None:
     save_config(config)
 
 
+def _load_cached_programs_by_id() -> dict[str, dict[str, Any]]:
+    """cache/*.json から全番組を {id: program} 形式で読み込む（新しいキャッシュで上書き）。"""
+    by_id: dict[str, dict[str, Any]] = {}
+    if not CACHE_DIR.exists():
+        return by_id
+    for cfile in sorted(CACHE_DIR.glob("*.json")):
+        try:
+            items = json.loads(cfile.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                continue
+            for p in items:
+                ev_id = p.get("id")
+                if ev_id:
+                    by_id[ev_id] = p
+        except Exception:
+            pass
+    return by_id
+
+
+def _resolve_program_sort_dt(program: dict[str, Any]) -> dt.datetime | None:
+    if program.get("start_time"):
+        try:
+            return dt.datetime.fromisoformat(str(program["start_time"]))
+        except ValueError:
+            pass
+    if program.get("datetime"):
+        return parse_display_datetime(str(program["datetime"]))
+    return None
+
+
+def _search_programs_combined(
+    query: str,
+    config: dict[str, Any],
+    *,
+    include_all_channels: bool = False,
+    local_only: bool = False,
+    limit: int = 30,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """
+    bangumi.org のオンライン検索とローカルキャッシュ (cache/*.json) の検索・補完を統合して返す。
+    戻り値: (番組リスト, オンライン取得件数, ローカルキャッシュ追加件数)
+    """
+    q = query.strip()
+    if not q:
+        return [], 0, 0
+
+    exclude_paid = (
+        False if include_all_channels else bool(config.get("exclude_paid_channels", True))
+    )
+    cached_by_id = _load_cached_programs_by_id()
+
+    online_items: list[dict[str, Any]] = []
+    if not local_only:
+        scraper = BangumiScraper(config)
+        try:
+            online_items = scraper.search_programs(
+                q, include_all_channels=include_all_channels
+            )
+        finally:
+            scraper.close()
+
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    online_kept = 0
+    for item in online_items:
+        ch = item.get("channel", "")
+        if exclude_paid and is_paid_channel(ch):
+            continue
+        ev_id = item["id"]
+        cached = cached_by_id.get(ev_id)
+        if cached:
+            for k in ("description", "start_time", "duration", "pid"):
+                if not item.get(k) and cached.get(k):
+                    item[k] = cached[k]
+        item.setdefault("reason", f"検索「{q}」に一致 (bangumi.org)")
+        merged_by_id[ev_id] = item
+        online_kept += 1
+
+    # ローカルキャッシュの今後放送予定番組からもAND部分一致で補完検索
+    tokens = [
+        unicodedata.normalize("NFKC", tok).lower()
+        for tok in re.split(r"[\s　]+", q)
+        if tok.strip()
+    ]
+    now = dt.datetime.now(JST)
+    local_added = 0
+    if tokens:
+        for ev_id, cp in cached_by_id.items():
+            if ev_id in merged_by_id:
+                continue
+            ch = cp.get("channel", "")
+            if exclude_paid and is_paid_channel(ch):
+                continue
+            start_dt = _resolve_program_sort_dt(cp)
+            if start_dt is not None and start_dt < now - dt.timedelta(minutes=15):
+                continue
+            hay = unicodedata.normalize(
+                "NFKC",
+                " ".join(
+                    str(cp.get(k) or "")
+                    for k in ("title", "description", "channel", "genre")
+                ),
+            ).lower()
+            if all(tok in hay for tok in tokens):
+                copied = dict(cp)
+                copied["reason"] = f"検索「{q}」に一致 (ローカル番組表キャッシュ)"
+                merged_by_id[ev_id] = copied
+                local_added += 1
+
+    # 放送日時順（昇順）にソート
+    far_future = dt.datetime(2099, 12, 31, tzinfo=JST)
+    sorted_items = sorted(
+        merged_by_id.values(),
+        key=lambda p: (_resolve_program_sort_dt(p) or far_future, p.get("title", "")),
+    )
+    if limit > 0:
+        sorted_items = sorted_items[:limit]
+    return sorted_items, online_kept, local_added
+
+
+def display_search_results(
+    results: list[dict[str, Any]],
+    query: str,
+    res_index: NasneReservationIndex | None = None,
+) -> None:
+    table = Table(
+        title=f"🔍 検索結果「{query}」 ({len(results)}件)",
+        show_lines=True,
+        header_style="bold cyan",
+    )
+    table.add_column("No", justify="right", style="bold", width=3)
+    table.add_column("状態", width=15)
+    table.add_column("放送日時 / 放送局", style="green", width=22)
+    table.add_column("ジャンル", style="yellow", width=14)
+    table.add_column("タイトル / 概要", style="white")
+
+    for idx, p in enumerate(results, start=1):
+        n_name = res_index.find_reserved_nasne(p) if res_index is not None else None
+        if n_name:
+            status = f"[bold green]✔ 予約済({n_name})[/bold green]"
+        elif res_index is not None and not res_index.is_receivable(p):
+            status = "[dim]受信外[/dim]"
+        else:
+            status = "[dim]未予約[/dim]"
+
+        new_mark = " [bold bright_green][新][/bold bright_green]" if is_new_program(p) else ""
+        rerun_mark = " [dim][再][/dim]" if p.get("is_rerun") else ""
+        dt_ch = f"{p.get('datetime', '')}\n[bold]{p.get('channel', '')}[/bold]"
+        desc = (p.get("description") or "（あらすじ未取得）")[:110]
+        body = f"[bold white]{p.get('title', '')}[/bold white]{new_mark}{rerun_mark}\n[dim]{desc}[/dim]"
+        table.add_row(str(idx), status, dt_ch, p.get("genre", ""), body)
+
+    console.print(table)
+
+
+def _run_single_search(
+    query: str,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    nasnes: list[dict[str, str]],
+    res_index: NasneReservationIndex,
+) -> tuple[bool, int]:
+    limit = int(getattr(args, "limit", None) or 30)
+    include_all = bool(getattr(args, "all_channels", False))
+    local_only = bool(getattr(args, "local_only", False))
+
+    try:
+        with console.status(f"[bold cyan]🔍 「{query}」を検索中...[/bold cyan]"):
+            results, online_cnt, local_cnt = _search_programs_combined(
+                query,
+                config,
+                include_all_channels=include_all,
+                local_only=local_only,
+                limit=limit,
+            )
+    except Exception as err:
+        console.print(f"[bold yellow]⚠ オンライン検索に失敗 ({type(err).__name__}): {err}[/bold yellow]")
+        console.print("[dim]ローカルキャッシュのみで再検索します...[/dim]")
+        results, online_cnt, local_cnt = _search_programs_combined(
+            query,
+            config,
+            include_all_channels=include_all,
+            local_only=True,
+            limit=limit,
+        )
+
+    if not results:
+        hint = "" if include_all else "（CSや有料局も含める場合は `--all-channels` を指定してください）"
+        console.print(f"[yellow]「{query}」に一致する今後の放送予定は見つかりませんでした。{hint}[/yellow]")
+        return True, 0
+
+    src_note = (
+        f"ローカルキャッシュ: {local_cnt}件"
+        if local_only
+        else f"bangumi.org: {online_cnt}件 / ローカル補完追加: {local_cnt}件"
+    )
+    console.print(f"[dim]検索ヒット: {len(results)}件 ({src_note})[/dim]")
+    display_search_results(results, query, res_index=res_index)
+
+    if getattr(args, "no_interactive", False):
+        return True, 0
+
+    return interactive_feedback(
+        results,
+        config,
+        update_last_checked=False,
+        mark_skipped_as_seen=False,
+        header_title=f"🔍 検索結果「{query}」のチェック＆録画予約",
+        extra_keyword_candidates=[query],
+        nasnes=nasnes,
+        res_index=res_index,
+    )
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    config = load_config()
+    raw_terms: list[str] = getattr(args, "query", None) or []
+    initial_query = " ".join(raw_terms).strip()
+    skip_summarize = bool(
+        getattr(args, "no_summarize", False) or getattr(args, "fast", False)
+    )
+
+    with console.status("[bold cyan]nasne の接続状態と予約リストを確認中...[/bold cyan]"):
+        nasnes, res_index = build_reservation_index(config)
+
+    if initial_query:
+        _ok, ev_cnt = _run_single_search(initial_query, config, args, nasnes, res_index)
+        if ev_cnt > 0 and not skip_summarize:
+            _auto_summarize_after_session(config)
+        return
+
+    # 引数なし起動: 対話的にキーワードを入力して連続検索できるモード
+    console.print(
+        Panel(
+            "番組名や出演者・キーワードを入力して検索し、その場で録画予約 (r) や\n"
+            "「〇 選ぶ / × いらない / 優先・NGキーワード追加」でレコメンドを更新できます。\n"
+            "[dim]終了するには空のまま Enter または q を入力してください。[/dim]",
+            title="🔍 番組検索モード",
+            border_style="cyan",
+        )
+    )
+    total_evaluated = 0
+    while True:
+        try:
+            q = console.input("\n[bold cyan]🔍 検索キーワード>[/bold cyan] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[yellow]検索モードを終了します。[/yellow]")
+            break
+        if not q or q.lower() in ("q", "quit", "exit"):
+            break
+        _ok, ev_cnt = _run_single_search(q, config, args, nasnes, res_index)
+        total_evaluated += ev_cnt
+
+    if total_evaluated > 0 and not skip_summarize:
+        _auto_summarize_after_session(config)
+
+
 def cmd_summarize(_args: argparse.Namespace) -> None:
     config = load_config()
     try:
@@ -1561,6 +1843,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="対話選択を開かず、今後の「〇 選ぶ」番組と nasne 予約状況の一覧だけを表示する",
     )
 
+    search_parser = subparsers.add_parser(
+        "search",
+        help="番組名やキーワードで検索し、録画予約やレコメンド評価（〇/×/キーワード追加）を行う",
+    )
+    search_parser.add_argument(
+        "query",
+        nargs="*",
+        help="検索する番組名やキーワード（省略時は対話入力で連続検索）",
+    )
+    search_parser.add_argument(
+        "--all-channels",
+        "-A",
+        action="store_true",
+        help="CSや有料放送局も含めて全チャンネルの検索結果を表示する",
+    )
+    search_parser.add_argument(
+        "--local-only",
+        "-L",
+        action="store_true",
+        help="bangumi.org へアクセスせずローカル番組表キャッシュのみから検索する",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=30,
+        help="検索結果の最大表示件数（デフォルト: 30）",
+    )
+    search_parser.add_argument(
+        "--no-interactive",
+        action="store_true",
+        help="検索結果の一覧表示のみ行い、対話操作をスキップする",
+    )
+    search_parser.add_argument(
+        "--no-summarize",
+        action="store_true",
+        help="評価保存後の自動プロファイル更新（LLMサマライズ）をスキップする",
+    )
+
     subparsers.add_parser(
         "summarize",
         help="蓄積された liked/disliked から好みの境界線（5箇条）とタグを生成・更新する",
@@ -1579,6 +1899,8 @@ def main() -> None:
         cmd_exclude(args)
     elif args.subcommand == "record":
         cmd_record(args)
+    elif args.subcommand == "search":
+        cmd_search(args)
     elif args.subcommand == "summarize":
         cmd_summarize(args)
     else:

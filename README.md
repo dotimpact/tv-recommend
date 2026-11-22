@@ -103,7 +103,25 @@ python main.py record --list
 
 ---
 
-### 3. 関心キーワード・除外キーワードの管理 (`keyword` / `exclude`)
+### 3. 番組名・キーワード検索＆録画予約・レコメンド更新 (`search`)
+
+番組名やキーワードで今後放送予定の番組（`bangumi.org` ＋ ローカルキャッシュ補完）を横断検索し、そのまま対話UIで **nasne 録画予約 (`r`)** や **レコメンド学習 (`o` 〇選ぶ / `x` ×いらない / `p` 優先キーワード追加 / `n` NGキーワード追加)** を行えます。評価した場合は自動で好みプロファイル・重み付きタグも更新されます。
+
+```bash
+# キーワードを指定して検索＆チェック
+python main.py search "NHKスペシャル"
+
+# 引数なしで対話検索モードを起動（連続検索可能）
+python main.py search
+
+# CS・有料放送局も含めて検索 / 一覧表示のみ / ローカルキャッシュのみ
+python main.py search "映画" --all-channels --no-interactive
+python main.py search "ドキュメンタリー" --local-only
+```
+
+---
+
+### 4. 関心キーワード・除外キーワードの管理 (`keyword` / `exclude`)
 
 ```bash
 # 関心キーワード（タイトル・概要に部分一致したら無条件で最優先ピックアップ）
@@ -119,7 +137,7 @@ python main.py exclude rm "通販"
 
 ---
 
-### 4. 好みプロファイルの手動再集計 (`summarize`)
+### 5. 好みプロファイルの手動再集計 (`summarize`)
 
 ```bash
 python main.py summarize
