@@ -965,17 +965,23 @@ def _run_single_window(
     }
     disliked_pids = collect_disliked_pids(config)
 
-    if args.fast:
-        unseen = filter_unseen(
-            programs,
-            config.get("seen_ids", []),
-            config.get("exclude_keywords", []),
-            exclude_paid_channels=exclude_paid,
-            evaluated_titles=evaluated_titles,
-            disliked_titles=disliked_titles,
-            disliked_pids=disliked_pids,
+    unseen = filter_unseen(
+        programs,
+        config.get("seen_ids", []),
+        config.get("exclude_keywords", []),
+        exclude_paid_channels=exclude_paid,
+        evaluated_titles=evaluated_titles,
+        disliked_titles=disliked_titles,
+        disliked_pids=disliked_pids,
+    )
+    kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
+
+    if args.explore:
+        picks = score_fallback_local(
+            remaining, config, top_k=effective_limit, explore_only=True
         )
-        kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
+        period_label = f"{period_label} 🔭探索枠"
+    elif args.fast:
         picks = kw_matches + score_fallback_local(remaining, config, top_k=effective_limit)
     else:
         try:
@@ -986,18 +992,7 @@ def _run_single_window(
         except Exception as err:
             console.print(f"[bold yellow]⚠ LLM呼び出しスキップ ({type(err).__name__}): {err}[/bold yellow]")
             console.print("[dim]キーワード一致および履歴・ランキングに基づくローカル推薦を表示します。[/dim]")
-            unseen = filter_unseen(
-                programs,
-                config.get("seen_ids", []),
-                config.get("exclude_keywords", []),
-                exclude_paid_channels=exclude_paid,
-                evaluated_titles=evaluated_titles,
-                disliked_titles=disliked_titles,
-                disliked_pids=disliked_pids,
-            )
-            kw_matches, remaining = extract_keyword_matches(unseen, config.get("keywords", []))
-            fallback = score_fallback_local(remaining, config, top_k=effective_limit)
-            picks = kw_matches + fallback
+            picks = kw_matches + score_fallback_local(remaining, config, top_k=effective_limit)
 
     display_recommendations(picks, period_label=period_label)
     if args.no_interactive:
@@ -1817,6 +1812,12 @@ def build_parser() -> argparse.ArgumentParser:
         "-f",
         action="store_true",
         help="LLMを呼ばずローカルのTF-IDFベクトル類似度＋蓄積タグ照合のみで瞬時に選別する（約0.05秒）",
+    )
+    parser.add_argument(
+        "--explore",
+        "-e",
+        action="store_true",
+        help="既存の関心タグ・お気に入り枠・キーワードに当たらない探索枠の番組だけを表示する（LLM不使用）",
     )
 
     subparsers = parser.add_subparsers(dest="subcommand")

@@ -154,7 +154,9 @@ class NegativeWeightedTag(BaseModel):
 
 class ProfileSummaryResponse(BaseModel):
     five_rules: list[str] = Field(
-        description="ユーザーの好みの全体傾向を表す5箇条", min_length=5, max_length=5
+        description="『見たい』履歴から読み取れる好みの全体傾向を表す5箇条（避けるべきジャンル・番組タイプのルールは含めない）",
+        min_length=5,
+        max_length=5,
     )
     favorite_series: list[WeightedTag] = Field(
         description="『見たい』履歴から抽出した具体的な番組シリーズ名・放送枠名と重み(1〜5)。※放送大学の個別講義名はここに入れずpositive_tagsに入れること"
@@ -1052,7 +1054,11 @@ def _build_scoring_prompt(
 
     if disliked:
         lines.append("")
-        lines.append("## 過去に「好みと違う (Negative)」と評価した番組履歴（直近最大30件・除外傾向）")
+        lines.append("## 過去に「好みと違う (Negative)」と評価した番組履歴（直近最大15件）")
+        lines.append(
+            "※これらは個別番組の不採用シグナル。同じシリーズや、具体的な企画・出演者・題材が共通する候補のみ減点し、"
+            "ジャンルや番組タイプ（ドラマ・バラエティ・ニュース等）全体を避ける根拠にはしないこと。"
+        )
         for item in disliked:
             lines.append(
                 f"- [{item.get('genre', '')}] {item.get('title', '')}: {item.get('description', '')}"
@@ -1111,6 +1117,7 @@ def rank_candidates_locally(
     candidates: list[dict[str, Any]],
     config: dict[str, Any],
     limit: int = 35,
+    explore_only: bool = False,
 ) -> list[dict[str, Any]]:
     """
     文字バイグラム TF-IDF ベクトル類似度（個別Liked番組とのMaxSim）＋ 重み付き蓄積タグ・シリーズ照合により、
@@ -1145,9 +1152,9 @@ def rank_candidates_locally(
         for bg in vec.keys():
             df_counts[bg] += 1
 
-    # ユーザーの視聴履歴（liked / disliked）からジャンル親和度を動的に算出（時間減衰付き）
+    # ジャンル親和度は liked のみから算出（時間減衰付き）。
+    # disliked は個別番組のシグナルとして TF-IDF 類似度・negative_tags でのみ扱い、ジャンルには一般化しない
     pos_genre_weights: Counter[str] = Counter()
-    neg_genre_weights: Counter[str] = Counter()
 
     total_liked = len(liked)
     liked_vecs: list[tuple[str, Counter[str], float]] = []
@@ -1168,32 +1175,16 @@ def rank_candidates_locally(
             if t:
                 pos_genre_weights[t] += recency_factor
 
-    total_disliked = len(disliked)
-    disliked_vecs: list[Counter[str]] = []
-    for i, item in enumerate(disliked):
-        disliked_vecs.append(
-            _char_bigrams(f"{item.get('title', '')} {item.get('description', '')}")
-        )
-        dist_from_newest = total_disliked - 1 - i
-        d_recency = (
-            1.0
-            if dist_from_newest < 20
-            else (0.85 if dist_from_newest < 50 else 0.70)
-        )
-        for tok in re.split(r"[／・/]", item.get("genre") or ""):
-            t = tok.strip()
-            if t:
-                neg_genre_weights[t] += d_recency
+    disliked_vecs: list[Counter[str]] = [
+        _char_bigrams(f"{item.get('title', '')} {item.get('description', '')}")
+        for item in disliked
+    ]
 
     def _genre_affinity(genre_str: str) -> float:
         toks = [t.strip() for t in re.split(r"[／・/]", genre_str or "") if t.strip()]
         if not toks:
             return 0.0
-        vals = [
-            (pos_genre_weights[t] - neg_genre_weights[t])
-            / (pos_genre_weights[t] + neg_genre_weights[t] + 4.0)
-            for t in toks
-        ]
+        vals = [pos_genre_weights[t] / (pos_genre_weights[t] + 4.0) for t in toks]
         return sum(vals) / len(vals)
 
     idf: dict[str, float] = {
@@ -1269,7 +1260,7 @@ def rank_candidates_locally(
 
         # 放送大学は具体的な関心タグにヒットしていない場合、スコアを少し抑える
         ouj_penalty = 0.8 if ("放送大学" in ch and not tag_hits) else 0.0
-        # 視聴履歴（liked / disliked）から動的に計算されたジャンル親和度
+        # liked 履歴から動的に計算されたジャンル親和度（0〜1）
         genre_affinity = _genre_affinity(c.get("genre") or "")
         is_new = is_new_program(c)
         # 新番組ボーナスは強いNGタグに該当しない番組に対して加算
@@ -1301,7 +1292,6 @@ def rank_candidates_locally(
             and not tag_hits
             and neg_tag_penalty == 0
             and "放送大学" not in ch
-            and genre_affinity >= 0.0
             and best_sim >= max_neg_sim
         ):
             desc_str = c.get("description") or ""
@@ -1313,6 +1303,14 @@ def rank_candidates_locally(
                 + min(0.5, len(desc_str) / 150.0)
             )
             explore_pool.append((explore_score, enriched))
+
+    if explore_only:
+        # 探索専用モードでは、評価済み番組の別回・別曜日（類似度が高いもの）も新規開拓とみなさない
+        explore_pool.sort(key=lambda x: x[0], reverse=True)
+        fresh = [item for _es, item in explore_pool if not item["_best_liked_title"]]
+        for item in fresh:
+            item["_is_explore"] = True
+        return _apply_channel_cap(fresh, limit=limit, default_ch_max=4)
 
     scored_items.sort(key=lambda x: x[0], reverse=True)
     ordered_all = [item for _s, item in scored_items]
@@ -1415,11 +1413,14 @@ def score_fallback_local(
     candidates: list[dict[str, Any]],
     config: dict[str, Any],
     top_k: int = 15,
+    explore_only: bool = False,
 ) -> list[dict[str, Any]]:
     """
-    ローカルTF-IDFベクトル類似度＋蓄積タグ・シリーズ一致による高速スコアリング（--fast モードやAPI上限時用）。
+    ローカルTF-IDFベクトル類似度＋蓄積タグ・シリーズ一致による高速スコアリング（--fast / --explore モードやAPI上限時用）。
     """
-    ranked_local = rank_candidates_locally(candidates, config, limit=top_k)
+    ranked_local = rank_candidates_locally(
+        candidates, config, limit=top_k, explore_only=explore_only
+    )
     results: list[dict[str, Any]] = []
     for idx, c in enumerate(ranked_local):
         reasons: list[str] = []
@@ -1504,8 +1505,8 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
         "以下はユーザーが過去に「見たい (Liked)」または「好みと違う (Disliked)」と分類したテレビ番組の履歴です。",
         "過去の固定観念に縛られず、**直近の関心トレンドを最重視しつつ、新陳代謝（強化・減衰・入れ替え）** を行って以下の4項目をゼロから再抽出してください：",
         "",
-        "1. five_rules: 全体の好みの境界線（5箇条）",
-        "   - ※注意: 個別番組を数件『好みと違う』にしただけで大分類ジャンル全体を否定する極端なルールを書かないこと。",
+        "1. five_rules: 『見たい』履歴から読み取れる好みの全体傾向（5箇条）",
+        "   - ※絶対禁止: 『〜は避ける』『〜よりも〜を重視』のような、ジャンルや番組タイプを否定・回避するルールを書かないこと。『好みと違う』は個別番組のシグナルであり、negative_tags でのみ扱う。",
         "2. favorite_series: 『見たい』に含まれる番組のシリーズ名・枠名と重み(1〜5)。",
         "   - ※絶対禁止: 一般ジャンル名や汎用的な一般名詞を favorite_series に入れてはいけない（必ず履歴中の固有番組シリーズ名にすること）。",
         "   - 直近20件で複数回選ばれている定番シリーズは weight=4〜5、直近で選ばれていない古いシリーズは重みを下げ（weight=1〜3）自然減衰させること。",

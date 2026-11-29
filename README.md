@@ -80,6 +80,10 @@ python main.py --ahead
 # LLMを使わずローカルTF-IDF＋タグ照合のみで瞬時に表示（約0.05秒）
 python main.py --fast
 
+# 関心タグ・お気に入り枠・キーワード・評価済み番組の別回に当たらない「探索枠」の番組だけを表示（LLM不使用）
+# --ahead / --date と併用可。評価すれば通常どおりプロファイルに学習される
+python main.py --explore
+
 # 指定した日付（過去・未来）から2日分をチェック
 python main.py --date 2026-11-11
 
