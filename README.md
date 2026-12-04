@@ -151,6 +151,23 @@ python main.py summarize
 
 ---
 
+### 6. 探索タグ (`explore_tags`)
+
+推薦が既存の関心タグの周辺だけに狭まらないよう、プロファイル再集計のたびに LLM が関心タグから1歩隣の概念（例: 町工場 → 事業承継、デザイン×町工場 → 工業デザイン）を「探索タグ」として6〜10個提案し、`config.json` の `explore_tags` に追加します。
+
+- 探索タグは再集計をまたいで残ります。発想元の関心タグが消えても消えません。
+- 探索枠の半分は、探索タグとの意味的な近さ（ローカル埋め込みモデル `cl-nagoya/ruri-v3-30m`）で選ばれます。理由欄に `🔭 探索枠「事業承継」（町工場×資本主義 から）` のように表示されます。
+- 探索枠の番組に 〇 / × を付けると、そのタグの表示・〇・× の回数が記録されます。3回以上 × で 〇 が0回のタグと、関心タグへ昇格したタグは次の再集計で外れます。
+- 埋め込みは任意機能です。未インストールなら探索タグは使われず、従来どおりの探索枠になります。
+
+```bash
+pip install -r requirements-embed.txt
+```
+
+初回はモデル読み込みに約4秒、新しい日の番組の埋め込みに数秒かかります。計算結果は `cache/embeddings.npz` に保存され、2回目以降は再計算しません。
+
+---
+
 ## ファイル構成
 
 ```text
@@ -158,9 +175,11 @@ tv-recommend/
 ├── main.py              # CLI エントリポイント・対話TUI・サブコマンド制御
 ├── scraper.py           # bangumi.org スクレイピング・EPG解析・重複排除・キャッシュ管理
 ├── recommender.py       # キーワード抽出・ローカルTF-IDF選別・Gemini API 推薦＆プロファイル要約
+├── embedder.py          # 探索タグ用のローカル埋め込み計算と cache/embeddings.npz キャッシュ
 ├── nasne.py             # nasne 自動検出(SSDP)・予約状況照合・競合チェック・録画予約API連携
 ├── config.example.json  # 設定ファイルの初期テンプレート（初回起動時に config.json が自動生成されます）
-└── requirements.txt     # 依存パッケージ一覧
+├── requirements.txt     # 依存パッケージ一覧
+└── requirements-embed.txt # 探索タグ用の任意依存（sentence-transformers）
 ```
 
 ## 設定項目 (`config.json`)

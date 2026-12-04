@@ -152,6 +152,16 @@ class NegativeWeightedTag(BaseModel):
     )
 
 
+class ExploreTag(BaseModel):
+    name: str = Field(description="探索タグ名（関心タグから1歩だけ離れた隣接概念）")
+    desc: str = Field(description="この概念を扱うテレビ番組がどんな内容になるかを表す1文")
+    from_tags: list[str] = Field(
+        description="発想元の関心タグ名（1〜2個。2つの関心の交差なら2個）",
+        min_length=1,
+        max_length=2,
+    )
+
+
 class ProfileSummaryResponse(BaseModel):
     five_rules: list[str] = Field(
         description="『見たい』履歴から読み取れる好みの全体傾向を表す5箇条（避けるべきジャンル・番組タイプのルールは含めない）",
@@ -169,6 +179,9 @@ class ProfileSummaryResponse(BaseModel):
             "『好みと違う』履歴から抽出した具体的な除外番組名または複合的で狭い要素と粒度分類・重み(1〜3)。"
             "※『アニメ』『ドラマ』『バラエティ』『映画』『音楽』『スポーツ』『料理』『旅』のような大分類ジャンルや一般的な広い単語は入れないこと"
         )
+    )
+    explore_tags: list[ExploreTag] = Field(
+        description="関心タグから1歩隣の、まだ開拓していない新しい探索タグ（6〜10個）"
     )
 
 
@@ -1067,7 +1080,10 @@ def _build_scoring_prompt(
     lines.append("")
     lines.append("## 候補番組リスト")
     for c in candidates:
-        explore_badge = "[探索枠候補] " if c.get("_is_explore") else ""
+        if c.get("_explore_tag"):
+            explore_badge = f"[探索枠候補: {c['_explore_tag']}←{'×'.join(c.get('_explore_from') or [])}] "
+        else:
+            explore_badge = "[探索枠候補] " if c.get("_is_explore") else ""
         new_badge = "[新番組/初回] " if is_new_program(c) else ""
         rank_badge = "[ランキング掲載] " if c.get("is_ranked") else ""
         desc = (c.get("description") or "")[:120]
@@ -1113,6 +1129,73 @@ def _apply_channel_cap(
     return selected
 
 
+# 探索タグと番組の類似度 z 値（候補全体でタグごとに標準化）がこれ未満なら誘導枠に採らない。
+# 5日分281組をLLMで関連判定した結果、z 3.0〜3.25 は無関係が63%、3.25以上は約37%で、それ以上に上げても改善しなかった
+EXPLORE_Z_MIN = 3.25
+
+
+def _select_guided_explore(
+    candidates: list[dict[str, Any]],
+    explore_tags: list[dict[str, Any]],
+    eligible: list[dict[str, Any]],
+    quota: int,
+) -> list[dict[str, Any]]:
+    """
+    探索タグごとに、埋め込み類似度の z 値が最も高い探索候補を順番に1件ずつ拾う（未検証のタグを優先）。
+    埋め込みが使えない場合は空リストを返し、従来の探索枠だけになる。
+    """
+    if quota <= 0 or not explore_tags or not eligible:
+        return []
+    import embedder
+
+    docs = embedder.embed(
+        [f"{c.get('title', '')} {c.get('description', '')}" for c in candidates], "doc"
+    )
+    queries = embedder.embed(
+        [f"{t['name']}。{t.get('desc', '')}" for t in explore_tags], "query"
+    )
+    if docs is None or queries is None:
+        return []
+    sim = queries @ docs.T
+    z = (sim - sim.mean(axis=1, keepdims=True)) / (sim.std(axis=1, keepdims=True) + 1e-9)
+
+    col_of = {c["id"]: j for j, c in enumerate(candidates)}
+    order = sorted(
+        range(len(explore_tags)),
+        key=lambda i: (explore_tags[i].get("shown", 0), -explore_tags[i].get("liked", 0)),
+    )
+    queues: dict[int, list[tuple[float, dict[str, Any]]]] = {}
+    for i in order:
+        row = [(float(z[i, col_of[e["id"]]]), e) for e in eligible]
+        queues[i] = sorted(
+            [(zv, e) for zv, e in row if zv >= EXPLORE_Z_MIN], key=lambda x: x[0], reverse=True
+        )
+
+    picked: list[dict[str, Any]] = []
+    picked_ids: set[str] = set()
+    while len(picked) < quota:
+        added = False
+        for i in order:
+            q = queues[i]
+            while q and q[0][1]["id"] in picked_ids:
+                q.pop(0)
+            if not q:
+                continue
+            zv, item = q.pop(0)
+            item["_is_explore"] = True
+            item["_explore_tag"] = explore_tags[i]["name"]
+            item["_explore_from"] = list(explore_tags[i].get("from") or [])
+            item["_explore_z"] = round(zv, 2)
+            picked.append(item)
+            picked_ids.add(item["id"])
+            added = True
+            if len(picked) >= quota:
+                break
+        if not added:
+            break
+    return picked
+
+
 def rank_candidates_locally(
     candidates: list[dict[str, Any]],
     config: dict[str, Any],
@@ -1141,6 +1224,7 @@ def rank_candidates_locally(
     ]
     liked: list[dict[str, Any]] = config.get("liked") or []
     disliked: list[dict[str, Any]] = config.get("disliked") or []
+    explore_tags: list[dict[str, Any]] = config.get("explore_tags") or []
 
     # IDF 計算（全候補＋履歴から高速算出）
     n_docs = max(1, len(candidates) + len(liked))
@@ -1228,6 +1312,9 @@ def rank_candidates_locally(
 
     scored_items: list[tuple[float, dict[str, Any]]] = []
     explore_pool: list[tuple[float, dict[str, Any]]] = []
+    # 探索タグ誘導枠の候補。dislike 履歴との類似は「liked より近い」ではなく「どれにも似ていない」で判定する
+    # （dislike が多いと大半の番組が liked より dislike にわずかに近くなり、explore_pool が十数件まで痩せるため）
+    guided_pool: list[dict[str, Any]] = []
     for idx, c in enumerate(candidates):
         title_desc_hay = f"{c.get('title', '')} {c.get('description', '')}".lower()
         hay = f"{title_desc_hay} {c.get('genre', '')}".lower()
@@ -1287,13 +1374,12 @@ def rank_candidates_locally(
         enriched["_best_liked_title"] = best_liked_title if best_sim >= 0.14 else ""
         scored_items.append((total_score, enriched))
 
-        if (
-            not series_hits
-            and not tag_hits
-            and neg_tag_penalty == 0
-            and "放送大学" not in ch
-            and best_sim >= max_neg_sim
-        ):
+        explore_ok = (
+            not series_hits and not tag_hits and neg_tag_penalty == 0 and "放送大学" not in ch
+        )
+        if explore_ok and max_neg_sim < 0.14:
+            guided_pool.append(enriched)
+        if explore_ok and best_sim >= max_neg_sim:
             desc_str = c.get("description") or ""
             explore_score = (
                 genre_affinity * 1.5
@@ -1308,6 +1394,15 @@ def rank_candidates_locally(
         # 探索専用モードでは、評価済み番組の別回・別曜日（類似度が高いもの）も新規開拓とみなさない
         explore_pool.sort(key=lambda x: x[0], reverse=True)
         fresh = [item for _es, item in explore_pool if not item["_best_liked_title"]]
+        # 探索枠の半分は探索タグに近い番組で埋め、残りは従来順
+        guided = _select_guided_explore(
+            candidates,
+            explore_tags,
+            [item for item in guided_pool if not item["_best_liked_title"]],
+            math.ceil(limit / 2),
+        )
+        guided_ids = {item["id"] for item in guided}
+        fresh = guided + [item for item in fresh if item["id"] not in guided_ids]
         for item in fresh:
             item["_is_explore"] = True
         return _apply_channel_cap(fresh, limit=limit, default_ch_max=4)
@@ -1326,14 +1421,22 @@ def rank_candidates_locally(
     explore_selected: list[dict[str, Any]] = []
     if explore_needed > 0 and explore_pool:
         explore_pool.sort(key=lambda x: x[0], reverse=True)
+        # 探索枠の半分は探索タグに近い番組で埋め、残りは従来順
+        explore_selected = _select_guided_explore(
+            candidates,
+            explore_tags,
+            [item for item in guided_pool if item["id"] not in selected_ids],
+            math.ceil(explore_needed / 2),
+        )
+        selected_ids.update(item["id"] for item in explore_selected)
         for _es, item in explore_pool:
+            if len(explore_selected) >= explore_needed:
+                break
             if item["id"] in selected_ids:
                 continue
             item["_is_explore"] = True
             explore_selected.append(item)
             selected_ids.add(item["id"])
-            if len(explore_selected) >= explore_needed:
-                break
 
     combined = main_selected + explore_selected
     if len(combined) < limit:
@@ -1424,7 +1527,11 @@ def score_fallback_local(
     results: list[dict[str, Any]] = []
     for idx, c in enumerate(ranked_local):
         reasons: list[str] = []
-        if c.get("_is_explore"):
+        if c.get("_explore_tag"):
+            reasons.append(
+                f"🔭 探索枠「{c['_explore_tag']}」（{'×'.join(c.get('_explore_from') or [])} から）"
+            )
+        elif c.get("_is_explore"):
             reasons.append("🔭 探索枠（新規開拓）")
         if is_new_program(c):
             reasons.append("新番組・初回放送")
@@ -1479,6 +1586,61 @@ def recommend_programs(
     return kw_matches + llm_matches
 
 
+def merge_explore_tags(
+    existing: list[dict[str, Any]] | None,
+    generated: list[dict[str, Any]],
+    positive_tags: list[dict[str, Any]],
+    favorite_series: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    既存の探索タグ（表示・評価カウンタ付き）に新規生成分を足す。
+    3回以上 × されて一度も 〇 されていないタグと、関心タグ・お気に入り枠へ昇格したタグは外す。
+    （誘導枠の番組は3件に1件ほどタグと無関係なので、× 2回ではタグ自体が外れとは言えない）
+    """
+    promoted = {
+        str(t.get("name", "")).strip().lower() for t in list(positive_tags) + list(favorite_series)
+    }
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for t in existing or []:
+        key = str(t.get("name", "")).strip().lower()
+        if not key or key in seen or key in promoted:
+            continue
+        if t.get("disliked", 0) >= 3 and t.get("liked", 0) == 0:
+            continue
+        seen.add(key)
+        merged.append(t)
+    for g in generated:
+        key = str(g.get("name", "")).strip().lower()
+        if not key or key in seen or key in promoted:
+            continue
+        seen.add(key)
+        merged.append(
+            {
+                "name": g["name"].strip(),
+                "desc": g.get("desc", ""),
+                "from": list(g.get("from_tags") or g.get("from") or []),
+                "shown": 0,
+                "liked": 0,
+                "disliked": 0,
+            }
+        )
+    return merged
+
+
+def record_explore_feedback(config: dict[str, Any], tag_name: str, choice: str) -> None:
+    """探索枠で表示した番組への評価を、その探索タグのカウンタに加算する。"""
+    for t in config.get("explore_tags") or []:
+        if t.get("name") != tag_name:
+            continue
+        t["shown"] = t.get("shown", 0) + 1
+        if choice in ("like", "record"):
+            t["liked"] = t.get("liked", 0) + 1
+        elif choice == "dislike":
+            t["disliked"] = t.get("disliked", 0) + 1
+        return
+
+
 def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
     """
     蓄積された liked / disliked と現在のタグ群から、
@@ -1496,6 +1658,7 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
     if not api_key:
         raise RuntimeError("`.env` または環境変数に GEMINI_API_KEY が設定されていません。")
 
+    existing_explore = "、".join(t.get("name", "") for t in config.get("explore_tags") or [])
     recent_liked = liked[-20:]
     older_liked = liked[-65:-20]
     recent_disliked = disliked[-20:]
@@ -1503,7 +1666,7 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
 
     lines = [
         "以下はユーザーが過去に「見たい (Liked)」または「好みと違う (Disliked)」と分類したテレビ番組の履歴です。",
-        "過去の固定観念に縛られず、**直近の関心トレンドを最重視しつつ、新陳代謝（強化・減衰・入れ替え）** を行って以下の4項目をゼロから再抽出してください：",
+        "過去の固定観念に縛られず、**直近の関心トレンドを最重視しつつ、新陳代謝（強化・減衰・入れ替え）** を行って以下の1〜4をゼロから再抽出し、5の探索タグを新しく提案してください：",
         "",
         "1. five_rules: 『見たい』履歴から読み取れる好みの全体傾向（5箇条）",
         "   - ※絶対禁止: 『〜は避ける』『〜よりも〜を重視』のような、ジャンルや番組タイプを否定・回避するルールを書かないこと。『好みと違う』は個別番組のシグナルであり、negative_tags でのみ扱う。",
@@ -1521,6 +1684,15 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
         "   - **重要**: 『〜向け』『〜系』のように履歴本文に存在しない架空の合成語を作らず、番組テキストに実在して候補照合できる具体的な語（番組シリーズ名・出演者/枠名・サブジャンル語など）を抽出すること。",
         "   - **絶対禁止**: 大分類ジャンル名や、広すぎる一般名詞を入れてはいけない。",
         "   - **直近20件** の『好みと違う』履歴を最重視し、古い履歴（21〜65件前）にしか現れない要素は重みを減衰させること（重みは原則 weight=1〜2、繰り返し除外されている明確な対象のみ最大3）。",
+        "5. explore_tags: 関心を広げるための **新しい** 探索タグを6〜10個。関心タグから1歩だけ離れた隣接概念にすること。",
+        "   - **絶対禁止**: 関心タグの言い換え・同義語・下位語（悪い例: 登山→トレッキング）。",
+        "   - 次の関係軸からバランスよく選ぶこと: 上位・兄弟概念（登山→地質学）、担い手・場所（寿司→漁師町）、"
+        "歴史・由来（コーヒー→植民地貿易）、異分野での現れ方（書道→書体設計）、2つの関心タグの交差（落語×建築→芝居小屋）。",
+        "   - 上の例は関係の種類を示すだけなので、例の語そのものは使わず、このユーザーの関心タグから発想すること。",
+        "   - from_tags には発想元の関心タグ名を入れる（交差の場合は2つ、それ以外は1つ）。",
+        "   - desc は、その概念を扱うテレビ番組がどんな内容になるかを1文で書くこと。",
+        "   - negative_tags に当たる要素や、『好みと違う』履歴の題材に該当する探索タグは禁止。",
+        f"   - 既存の探索タグと同じものは出さないこと: {existing_explore or '（なし）'}",
         "",
         "## 1. 直近の「見たい (Liked)」履歴（最新最大20件・現在のトレンドとして最重視）",
     ]
@@ -1600,5 +1772,11 @@ def summarize_profile(config: dict[str, Any]) -> dict[str, Any]:
             merged_neg_raw,
             liked=liked,
             disliked=disliked,
+        ),
+        "explore_tags": merge_explore_tags(
+            config.get("explore_tags"),
+            [t.model_dump() for t in parsed.explore_tags],
+            pos_tags,
+            fav_series,
         ),
     }

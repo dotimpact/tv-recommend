@@ -53,6 +53,7 @@ from recommender import (
     is_new_program,
     is_paid_channel,
     recommend_programs,
+    record_explore_feedback,
     score_fallback_local,
     summarize_profile,
 )
@@ -86,6 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "favorite_series": [],
     "positive_tags": [],
     "negative_tags": [],
+    "explore_tags": [],
     "liked": [],
     "disliked": [],
     "seen_ids": [],
@@ -639,6 +641,8 @@ def interactive_feedback(
                 dislike_entry["pid"] = prog_pid
             config["disliked"].append(dislike_entry)
             disliked_count += 1
+        if p.get("_explore_tag"):
+            record_explore_feedback(config, p["_explore_tag"], choice)
 
         if (mark_skipped_as_seen or choice != "skip") and ev_id not in config["seen_ids"]:
             config["seen_ids"].append(ev_id)
@@ -1015,6 +1019,16 @@ def _print_summary_panel(res: dict[str, Any], config: dict[str, Any]) -> None:
         f"{format_weighted_tags(res['positive_tags'])}\n\n"
         f"[bold red]■ 蓄積されたNG・除外タグ ({len(res['negative_tags'])}件)[/bold red]\n"
         f"{format_weighted_tags(res['negative_tags'])}\n\n"
+        f"[bold blue]■ 探索タグ ({len(res['explore_tags'])}件 / 表示・〇・× の回数)[/bold blue]\n"
+        + (
+            "\n".join(
+                f"{t['name']} ← {'×'.join(t.get('from') or [])} "
+                f"(表示{t.get('shown', 0)} / 〇{t.get('liked', 0)} / ×{t.get('disliked', 0)})"
+                for t in res["explore_tags"]
+            )
+            or "（なし）"
+        )
+        + "\n\n"
         f"[bold green]■ 全体傾向の5箇条 (profile_summary)[/bold green]\n"
         f"{res['profile_summary']}"
     )
@@ -1038,6 +1052,7 @@ def _auto_summarize_after_session(config: dict[str, Any]) -> None:
         config["favorite_series"] = res["favorite_series"]
         config["positive_tags"] = res["positive_tags"]
         config["negative_tags"] = res["negative_tags"]
+        config["explore_tags"] = res["explore_tags"]
         save_config(config)
         _print_summary_panel(res, config)
     except Exception as err:
@@ -1771,6 +1786,7 @@ def cmd_summarize(_args: argparse.Namespace) -> None:
     config["favorite_series"] = res["favorite_series"]
     config["positive_tags"] = res["positive_tags"]
     config["negative_tags"] = res["negative_tags"]
+    config["explore_tags"] = res["explore_tags"]
     save_config(config)
     _print_summary_panel(res, config)
 
